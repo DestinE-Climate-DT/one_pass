@@ -19,6 +19,8 @@ Welcome to one_pass's documentation!
    installation
    getting_started
    the_data_request
+   custom_statistics
+   spatial_masking
    a_note_on_timestamps
    a_note_on_the_output
    parallel_computing_quick_reference

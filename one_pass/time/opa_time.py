@@ -5,20 +5,19 @@ and temporal state throughout the statistical computation process.
 """
 
 import math
-from typing import Optional, TYPE_CHECKING
+from logging import Logger
+from typing import Optional
 
 import numpy as np
 from pandas import Timestamp
 
 from one_pass.log import clone_logger
 from one_pass.options import FrequencyKey
+from one_pass.request import Request
 from .conversion import (
     get_minutes_into_word,
     convert_word_to_minutes,
 )
-
-if TYPE_CHECKING:
-    from one_pass.opa import Opa
 
 
 class OpaTime:  # pylint: disable=R0902
@@ -28,15 +27,17 @@ class OpaTime:  # pylint: disable=R0902
     timestamps, and handles time-based validation and state management.
     """
 
-    def __init__(self, opa: "Opa"):
+    def __init__(self, request: Request, logger: Logger):
         """Initialize the OpaTime instance.
 
         Sets up time tracking attributes for the OPA computation.
 
         Parameters
         ----------
-        opa : Opa
-            Reference to the parent OPA instance.
+        request : Request
+            The OPA request configuration.
+        logger : Logger
+            Parent logger; a child logger named "OpaTime" is cloned from it.
 
         Attributes
         ----------
@@ -65,7 +66,7 @@ class OpaTime:  # pylint: disable=R0902
         #        True |      True | Current aggregation finalized,
         #                             i.e. OpaTime.reset() not yet called
 
-        self.opa = opa
+        self.request = request
         self.count: int = None
         self.n_data: int = None
         self.init_timestamp: Optional[Timestamp] = None
@@ -79,9 +80,9 @@ class OpaTime:  # pylint: disable=R0902
         self.num_statistics: int = 0
         self.filename: str = ""
         self.first_timestamp: Optional[Timestamp] = None
-        self.continuous = opa.request.stat_freq == FrequencyKey.CONTINUOUS
-        self.timestep = opa.request.time_step
-        self.logger = clone_logger(opa.logger, "OpaTime")
+        self.continuous = request.stat_freq == FrequencyKey.CONTINUOUS
+        self.timestep = request.time_step
+        self.logger = clone_logger(logger, "OpaTime")
 
     @property
     def first_year(self) -> int:
@@ -104,7 +105,7 @@ class OpaTime:  # pylint: disable=R0902
             The updated count (count_continuous for continuous stats, count otherwise).
         """
         self.count += weight
-        if self.opa.request.stat_freq == FrequencyKey.CONTINUOUS:
+        if self.request.stat_freq == FrequencyKey.CONTINUOUS:
             self.count_continuous += weight
             return self.count_continuous
         return self.count
@@ -190,11 +191,10 @@ class OpaTime:  # pylint: disable=R0902
         ValueError
             If output_freq is less than stat_freq for non-continuous statistics.
         """
-        opa = self.opa
-        stat_freq = opa.request.stat_freq
-        output_freq = opa.request.output_freq
+        stat_freq = self.request.stat_freq
+        output_freq = self.request.output_freq
 
-        opa.time.first_timestamp = timestamp
+        self.first_timestamp = timestamp
 
         # converting output freq into the number of minutes
         output_freq_minutes = convert_word_to_minutes(
@@ -211,7 +211,7 @@ class OpaTime:  # pylint: disable=R0902
             np.round((output_freq_minutes) / self.stat_freq_minutes)
         )
         # output_freq_min < self.time.stat_freq_min
-        if opa.time.num_statistics < 1 and stat_freq != FrequencyKey.CONTINUOUS:
+        if self.num_statistics < 1 and stat_freq != FrequencyKey.CONTINUOUS:
             raise ValueError(
                 "Output frequency can not be less than frequency of statistic"
             )
@@ -241,14 +241,14 @@ class OpaTime:  # pylint: disable=R0902
 
         For continuous statistics, n_data may be adjusted based on when
         the first data arrives within the output frequency period.
+        For continuous statistics, count_continuous and init_count_timestamp
+        are also reset here.
         """
 
-        opa = self.opa
-
-        output_freq = opa.request.output_freq
-        stat_freq = opa.request.stat_freq
-        time_step = opa.request.time_step
-        time_word = opa.request.time_word
+        output_freq = self.request.output_freq
+        stat_freq = self.request.stat_freq
+        time_step = self.request.time_step
+        time_word = self.request.time_word
 
         self.initialized = True
         self.finalized = False
@@ -256,15 +256,13 @@ class OpaTime:  # pylint: disable=R0902
         self.init_timestamp = timestamp
         self.last_timestamp = None
         self.stat_freq_minutes = convert_word_to_minutes(time_word, timestamp)
-        self._validate_timestep(opa, timestamp)
+        self._validate_timestep(timestamp)
 
         self.logger.info(
             "Initializing Opa.time with timestamp %s", timestamp.isoformat()
         )
 
-        timestamp_minutes = get_minutes_into_word(
-            timestamp, time_word, opa.time.first_year
-        )
+        timestamp_minutes = get_minutes_into_word(timestamp, time_word, self.first_year)
         if self.continuous:
             # if continuous, can start from any point in time so
             # n_data might not span the full output_freq (hence why
@@ -273,6 +271,8 @@ class OpaTime:  # pylint: disable=R0902
             self.n_data = math.ceil(
                 (self.stat_freq_minutes - timestamp_minutes) / time_step
             )
+            self.count_continuous = 0
+            self.init_count_timestamp = self.last_timestamp
             return
 
         # NON-CONTINUOUS STATISTIC
@@ -284,12 +284,12 @@ class OpaTime:  # pylint: disable=R0902
         self.n_data = int(self.stat_freq_minutes / time_step)
 
         if stat_freq == output_freq:
-            opa.time.num_statistics = 1
+            self.num_statistics = 1
             return
 
-        if opa.time.num_statistics == 0:
+        if self.num_statistics == 0:
             # Initializing an OpaTime for an Opa that will contain multiple aggregations
-            # and will output several data points in the same xr.DataSet.
+            # and will output several data points in the same xr.Dataset.
             # This routine should happen only once, i.e. at the very beginning with the very
             # first timestamp.
             self._initialize_multiple(timestamp)
@@ -300,7 +300,7 @@ class OpaTime:  # pylint: disable=R0902
                 "with stat_freq '%s'.",
                 str(timestamp),
                 output_freq.value,
-                opa.time.num_statistics,
+                self.num_statistics,
                 stat_freq.value,
             )
 
@@ -312,7 +312,7 @@ class OpaTime:  # pylint: disable=R0902
                 "%s statistics.",
                 str(self.last_timestamp),
                 output_freq.value,
-                opa.time.num_statistics,
+                self.num_statistics,
                 stat_freq.value,
             )
 
@@ -365,27 +365,27 @@ class OpaTime:  # pylint: disable=R0902
         self.last_timestamp = timestamp
         self.finalized = self._done()
 
-    def _validate_timestep_int(self, opa: "Opa"):
+    def _validate_timestep_int(self):
         """Checks if the time stamp of the data is wholly divisible
         by the time step. For example, if the time stamp was
         1990-01-01-00:15 but the time step was 60, 15/60 is not an
         integer value and this will pass an Exception
         """
-        if (self.stat_freq_minutes / opa.request.time_step).is_integer():
+        if (self.stat_freq_minutes / self.request.time_step).is_integer():
             return
         raise ValueError(
             "Frequency of the requested statistic (stat_freq) must "
             "be wholly divisible by the timestep (dt) of the input data."
         )
 
-    def _validate_timestep_size(self, opa: "Opa", timestamp: Timestamp):
-        freq_minutes = convert_word_to_minutes(opa.request.time_word, timestamp)
-        if freq_minutes < opa.request.time_step:
+    def _validate_timestep_size(self, timestamp: Timestamp):
+        freq_minutes = convert_word_to_minutes(self.request.time_word, timestamp)
+        if freq_minutes < self.request.time_step:
             raise ValueError(
                 "The given time_step in the request is too large for "
                 "the requested statistic"
             )
 
-    def _validate_timestep(self, opa: "Opa", timestamp: Timestamp):
-        self._validate_timestep_int(opa)
-        self._validate_timestep_size(opa, timestamp)
+    def _validate_timestep(self, timestamp: Timestamp):
+        self._validate_timestep_int()
+        self._validate_timestep_size(timestamp)

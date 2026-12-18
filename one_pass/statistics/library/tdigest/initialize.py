@@ -6,25 +6,25 @@ Currently the supported strategies are:
     - MPI (Message Parsing Interface)
 """
 
-from typing import TYPE_CHECKING
+# pylint: disable=W0613,R0903,R0913,R0914,R0915,R0917
+
+from logging import Logger
+from typing import List, Optional
 
 from crick import TDigest
 from one_pass.mpi import MPI_get_indices
+from one_pass.mp import MP_LAUNCHED
 
 
-if TYPE_CHECKING:
-    from one_pass.opa import Opa
-
-
-def initialise_mpi(opa: "Opa"):
+def initialise_mpi(size: int, compression: Optional[int]) -> List:
     """Initialize TDigest objects for MPI execution.
 
     Arguments
     ----------
-    opa : Opa
-        The OPA object which holds the DataSetInfo with the spacial size
     size : int
-        Total number of spatial points to distribute
+        Total number of spatial points to distribute.
+    compression : int or None
+        Compression parameter for TDigest. If None, defaults to 1.
 
     Returns
     -------
@@ -32,11 +32,8 @@ def initialise_mpi(opa: "Opa"):
         A sequence where local indices contain TDigest objects and
         remote indices contain None
     """
-    size = opa.data_set_info.size_data_source_tail
     start_index, end_index = MPI_get_indices(size)
 
-    # Read the compression from request. If it wasn't passed, set to 1
-    compression = opa.request.compression
     if compression is None:
         compression = 1
 
@@ -55,16 +52,19 @@ def initialise_mpi(opa: "Opa"):
     return local_sequence
 
 
-def initialise_no_mpi(opa: "Opa"):
+def initialise_no_mpi(
+    size: int, compression: Optional[int], logger: Optional[Logger] = None
+) -> Optional[List]:
     """Initialize a list of empty TDigest objects for non-MPI execution.
-
-    The number of elements matches the number of grid points for the incoming
-    data array, and is taken from opa.data_set_info
 
     Arguments
     ----------
-    opa : Opa
-        The OPA object which holds the DataSetInfo with the spacial size
+    size : int
+        Total number of spatial points (length of the flat TDigest list).
+    compression : int or None
+        Compression parameter for TDigest. If None, defaults to 1.
+    logger : Logger, optional
+        Logger instance for diagnostic messages.
 
     Returns
     -------
@@ -72,19 +72,16 @@ def initialise_no_mpi(opa: "Opa"):
         A sequence of empty TDigest objects with specified compression,
         or None if using MP mode (workers > 1) where workers manage their own TDigests
     """
-
     # In MP mode, workers manage their own TDigests (in memory or checkpoints)
     # Main process doesn't maintain the full array
-    if opa.workers > 1:
-        opa.logger.info("Initialising MP mode (TDigests managed by workers)")
+    if MP_LAUNCHED:
+        if logger is not None:
+            logger.info("Initialising MP mode (TDigests managed by workers)")
         return None
 
-    size = opa.data_set_info.size_data_source_tail
-
-    # Read the compression from request. If it wasn't passed, set to 1
-    compression = opa.request.compression
     if compression is None:
         compression = 1
 
-    opa.logger.info("Initialising digests")
+    if logger is not None:
+        logger.info("Initialising digests")
     return [TDigest(compression=compression) for _ in range(size)]

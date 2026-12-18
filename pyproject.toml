@@ -35,10 +35,10 @@ Repository = "https://gitlab.earth.bsc.es/digital-twins/de_340-2/one_pass"
 
 [project.optional-dependencies]
 ba = [
-    "bias_corr @ git+https://gitlab.earth.bsc.es/digital-twins/de_340-2/bias_adjustment.git@v0.5.5",
+    "bias_corr @ git+https://gitlab.earth.bsc.es/digital-twins/de_340-3/bias_adjustment.git@v0.5.8",
 ]
 tests = [
-    "coverage==7.2.*",
+    "coverage==7.6.*",
     "pylint==3.*",
     "pytest==8.*",
     "pytest-cov==4.*",
@@ -62,7 +62,7 @@ mpi = [
     "mpi4py==4.*",
 ]
 all = [
-    "bias_corr @ git+https://earth.bsc.es/gitlab/digital-twins/de_340-2/bias_adjustment.git@v0.5.5",
+    "bias_corr @ git+https://gitlab.earth.bsc.es/digital-twins/de_340-3/bias_adjustment.git@v0.5.8",
     "black[jupyter]==24.8.0",
     "mypy==1.11.1",
     "mypy-extensions==1.0.0",

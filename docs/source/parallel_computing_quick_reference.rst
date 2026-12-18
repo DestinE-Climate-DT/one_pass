@@ -22,6 +22,8 @@ At a Glance
 - ``percentile`` ✓
 - All others: Serial only
 
+Optional spatial masks (request key ``mask``) apply to histogram and percentile in serial, multiprocessing, and MPI modes. See :doc:`spatial_masking`.
+
 **Parallel Methods:**
 
 - **MPI**: Multi-node distributed computing

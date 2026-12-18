@@ -99,11 +99,11 @@ MPI support enables distributed parallel computation of histogram and percentile
 Bias adjustment
 ---------------
 
-Since version v0.7.0, the bias adjustment is performed in the One_Pass package through the `bias_adjustment package<https://earth.bsc.es/gitlab/digital-twins/de_340-2/bias_adjustment>`__.
+Since version v0.7.0, the bias adjustment is performed in the One_Pass package through the `bias_adjustment package<https://gitlab.earth.bsc.es/digital-twins/de_340-3/bias_adjustment>`__ (Python distribution name ``bias_corr``, currently v0.5.8 via the ``ba`` extra).
 
-To perform bias adjustment in a One-pass fashion, please install the One_Pass package with the bias_adjustment :ref:`dependency<install_deps>`. Alternatively, install the bias_adjustment package manually in the same environment as the One_Pass installation.
+To perform bias adjustment in a One-pass fashion, please install the One_Pass package with the bias_adjustment :ref:`dependency<install_deps>` (e.g. ``pip install '.[ba]'``). Alternatively, install the bias_adjustment package manually in the same environment as the One_Pass installation.
 
-Once the installation is complete, the request will admit :ref:`keys related to bias adjustment<ba_keys>`.
+Once the installation is complete, the request will admit :ref:`keys related to bias adjustment<ba_keys>` (full list for ``bias_corr`` v0.5.8, including detrend, dry-day, and cluster options).
 
 Installation for deliverable DE340.9.1.1
 -----------------------------------------

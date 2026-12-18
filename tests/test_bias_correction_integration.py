@@ -137,6 +137,7 @@ def da_model_bias_adjusted(ds_model):
         evaluate=False,
         proceed=False,
         detrend=True,
+        detrend_skip_years=10,
     )
 
 

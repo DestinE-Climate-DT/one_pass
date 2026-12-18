@@ -26,12 +26,12 @@ def initialise(opa: "Opa"):
     with the local TDigest objects and None everywhere else.
 
     The number of elements matches the number of grid points for the incoming
-    data array, and is taken from opa.data_set_info
+    data array, and is taken from opa.dataset_info
 
     Arguments
     ----------
     opa : Opa
-        The OPA object which holds the DataSetInfo with the spacial size
+        The OPA object which holds the DatasetInfo with the spacial size
 
     Returns
     -------
@@ -44,7 +44,7 @@ def initialise(opa: "Opa"):
     which properly initializes cumulative["tdigest"].
     """
 
-    size = opa.data_set_info.size_data_source_tail
+    size = opa.dataset_info.spacial_size
     compression = opa.request.compression
 
     if compression is None:
@@ -79,7 +79,7 @@ def update_mp(opa: "Opa", data_source: xr.DataArray, weight: int):
     def get_input_and_output_structure(
         opa: "Opa", data_source: xr.DataArray, weight: int
     ):
-        size = opa.data_set_info.size_data_source_tail
+        size = opa.dataset_info.spacial_size
         digests = opa.statistics.cumulative["tdigest"]
 
         # Prepare input for parallel processing
@@ -122,7 +122,7 @@ def update_mpi(opa: "Opa", data_source: xr.DataArray):
     which properly updates cumulative["tdigest"].
     """
 
-    size = opa.data_set_info.size_data_source_tail
+    size = opa.dataset_info.spacial_size
     data_source_values = np.reshape(data_source.values, size)
     tdigests = opa.statistics.cumulative["tdigest"]
     start_index, end_index = MPI_get_indices(size)
@@ -143,7 +143,7 @@ def update_mpi_large_weight(opa: "Opa", data_source: xr.DataArray, weight: int):
     which properly updates cumulative["tdigest"].
     """
 
-    size = opa.data_set_info.size_data_source_tail
+    size = opa.dataset_info.spacial_size
     data_source_values = np.reshape(data_source.values, (weight, -1))
     tdigests = opa.statistics.cumulative["tdigest"]
     start_index, end_index = MPI_get_indices(size)
@@ -162,7 +162,7 @@ def update_serial(opa: "Opa", data_source: xr.DataArray, weight: int):
     This function is deprecated. Use library.tdigest.update instead,
     which properly updates cumulative["tdigest"].
     """
-    size = opa.data_set_info.size_data_source_tail
+    size = opa.dataset_info.spacial_size
     assert size is not None
     tdigests = opa.statistics.cumulative["tdigest"]
 

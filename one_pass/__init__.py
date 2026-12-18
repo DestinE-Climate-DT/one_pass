@@ -11,6 +11,7 @@ from one_pass.opa import Opa
 from one_pass.request import Request, RequestError, load_yaml
 from one_pass.options import StatKey, FrequencyKey
 from one_pass.mpi import MPI_LAUNCHED, MPI_RANK, MPI_SIZE
+from one_pass.statistics.registry import stat_registry
 
 try:
     # Try to get the version using importlib.metadata
@@ -29,4 +30,5 @@ __all__ = [
     "MPI_LAUNCHED",
     "MPI_RANK",
     "MPI_SIZE",
+    "stat_registry",
 ]

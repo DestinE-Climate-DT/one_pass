@@ -1,32 +1,26 @@
 """One-Pass histogram library."""
 
-# pylint: disable=W0613
+# pylint: disable=W0613,R0903,R0913,R0914,R0915,R0917
 
-import logging
+from __future__ import annotations
+
 import os
+import logging
 import pickle
-import tempfile
-from pathlib import Path
-from typing import Tuple, TYPE_CHECKING
+from logging import Logger
+from typing import Callable, Optional, Tuple
 
 from joblib import Parallel, delayed
 import numpy as np
 from numpy.typing import NDArray
 from tqdm import tqdm
+import xarray as xr
 
-from one_pass.mpi import MPI, MPI_COMM, MPI_RANK, MPI_get_indices
-
-if TYPE_CHECKING:
-    from one_pass.opa import Opa
-
-
-def _get_memmap_path(label: str) -> Path:
-    """Return a path on /dev/shm (Linux) or the system temp directory."""
-    filename = f"opa_mmap_{label}_{os.getpid()}.dat"
-    shm_dir = Path("/dev/shm")
-    if shm_dir.exists() and shm_dir.is_dir():
-        return shm_dir / filename
-    return Path(tempfile.gettempdir()) / filename
+from one_pass.datasetinfo import DatasetInfo
+from one_pass.mpi import MPI, MPI_COMM, MPI_LAUNCHED, MPI_RANK, MPI_get_indices
+from one_pass.request import Request
+from .utils import get_memmap_path
+from .tdigest.update import TdigestComputer
 
 
 def _worker_compute_histograms_mmap(
@@ -39,31 +33,7 @@ def _worker_compute_histograms_mmap(
     edges_shape: Tuple[int, ...],
     start_index: int,
 ) -> None:
-    """Worker function that computes histograms and writes to memory-mapped files.
-
-    Runs in a separate process. Loads TDigests from the checkpoint file,
-    computes histograms, and writes results directly into the memory-mapped
-    arrays at the correct column offset.
-
-    Parameters
-    ----------
-    checkpoint_file : str
-        Path to the worker's checkpoint file containing TDigests.
-    bins : int
-        Number of bins for histogram.
-    hist_range : tuple
-        Range for histogram bins.
-    counts_path : str
-        File path of the memory-mapped array for histogram counts.
-    edges_path : str
-        File path of the memory-mapped array for histogram edges.
-    counts_shape : tuple[int, ...]
-        Shape of the full counts array (bins, size_data_source).
-    edges_shape : tuple[int, ...]
-        Shape of the full edges array (bins + 1, size_data_source).
-    start_index : int
-        Column offset in the shared arrays where this worker's results begin.
-    """
+    """Worker function that computes histograms and writes to memory-mapped files."""
     hist_counts = np.memmap(counts_path, dtype=np.int32, mode="r+", shape=counts_shape)
     hist_edges = np.memmap(edges_path, dtype=np.float64, mode="r+", shape=edges_shape)
 
@@ -80,68 +50,72 @@ def _worker_compute_histograms_mmap(
 
 
 def _finalize_histogram_mp(
-    opa: "Opa", bins: int, size_data_source: int
+    checkpoint_file_fn: Callable[[int, int], str],
+    bins: int,
+    hist_range: Optional[tuple],
+    n_workers: int,
+    size_data_source: int,
 ) -> Tuple[NDArray, NDArray]:
     """Compute histograms from worker checkpoint files in MP mode.
 
-    Creates memory-mapped arrays for counts and edges, then spawns parallel
-    workers that load their TDigests and write histogram results directly into
-    the mapped files — no per-worker arrays are returned or assembled.
-
     Parameters
     ----------
-    opa : Opa
-        OPA instance
+    checkpoint_file_fn : callable
+        ``(worker_id, n_workers) -> path`` factory for per-worker checkpoint files.
     bins : int
-        Number of bins for histogram
+        Number of bins for histogram.
+    hist_range : tuple or None
+        Range for histogram bins.
+    n_workers : int
+        Number of parallel workers.
     size_data_source : int
-        Total size of the data source
+        Total size of the data source.
 
     Returns
     -------
-    tuple[NDArray, NDArray]
-        (hist_counts, hist_edges) arrays with shape (bins, size_data_source)
-        and (bins + 1, size_data_source) respectively
+    tuple of (NDArray, NDArray)
+        ``(hist_counts, hist_edges)`` with shapes ``(bins, size_data_source)``
+        and ``(bins + 1, size_data_source)`` respectively.
     """
-    from one_pass.mp import MP_get_indices
-
-    checkpoint_dir = opa.request.checkpoint_filepath
-    if checkpoint_dir is None:
-        raise RuntimeError(
-            "checkpoint_filepath is None. This should have been set by update_mp "
-            "when workers > 1. Please ensure update_mp was called before finalization."
-        )
-
-    n_workers = opa.workers
-    hist_range = opa.request.range
+    from one_pass.mp import MP_get_indices as _mp_get_indices
 
     counts_shape = (bins, size_data_source)
     edges_shape = (bins + 1, size_data_source)
 
-    counts_path = _get_memmap_path("hist_counts")
-    edges_path = _get_memmap_path("hist_edges")
+    counts_path = get_memmap_path("hist_counts")
+    edges_path = get_memmap_path("hist_edges")
 
-    # Create memory-mapped files (w+ creates and zero-fills)
-    mmap_counts = np.memmap(counts_path, dtype=np.int32, mode="w+", shape=counts_shape)
-    mmap_edges = np.memmap(edges_path, dtype=np.float64, mode="w+", shape=edges_shape)
+    try:
+        mmap_counts = np.memmap(
+            counts_path, dtype=np.int32, mode="w+", shape=counts_shape
+        )
+        mmap_edges = np.memmap(
+            edges_path, dtype=np.float64, mode="w+", shape=edges_shape
+        )
+    except PermissionError:
+        # Fallback for environments where /dev/shm exists but isn't writable.
+        counts_path = Path(tempfile.gettempdir()) / counts_path.name
+        edges_path = Path(tempfile.gettempdir()) / edges_path.name
+        mmap_counts = np.memmap(
+            counts_path, dtype=np.int32, mode="w+", shape=counts_shape
+        )
+        mmap_edges = np.memmap(
+            edges_path, dtype=np.float64, mode="w+", shape=edges_shape
+        )
     mmap_counts.flush()
     mmap_edges.flush()
-    # Release main-process handles so workers can open independently
     del mmap_counts, mmap_edges
 
     try:
-        # Build worker arguments, skipping workers with no work
         worker_args = []
         for worker_id in range(n_workers):
-            start_index, end_index = MP_get_indices(
+            start_index, end_index = _mp_get_indices(
                 size_data_source, n_workers, worker_id
             )
             if end_index - start_index == 0:
                 continue
 
-            checkpoint_file = opa.request.checkpoint_file_for_worker(
-                worker_id, n_workers
-            )
+            checkpoint_file = checkpoint_file_fn(worker_id, n_workers)
             if not os.path.exists(checkpoint_file):
                 raise FileNotFoundError(
                     f"Missing worker file for worker {worker_id}. "
@@ -161,12 +135,10 @@ def _finalize_histogram_mp(
                 )
             )
 
-        # Execute histogram computation in parallel
         Parallel(n_jobs=n_workers)(
             delayed(_worker_compute_histograms_mmap)(*args) for args in worker_args
         )
 
-        # Read results back from memory-mapped files into regular numpy arrays
         hist_counts = np.array(
             np.memmap(counts_path, dtype=np.int32, mode="r", shape=counts_shape)
         )
@@ -180,112 +152,139 @@ def _finalize_histogram_mp(
     return hist_counts, hist_edges
 
 
-# NOTE: Could be returned to the user as-is (no tdigest)
-def finalize_histogram(opa: "Opa") -> Tuple[NDArray, NDArray]:
-    """Converts tdigests into histograms. It first creates the
-    two attributes, bin_edges and bin_counts which it then fills
-    with the output of the data from the t-digest histogram func.
-    It then re-shapes these attributes back into the original grid.
-    (https://github.com/dask/crick/blob/main/crick/tdigest.pyx)
+def finalize_histogram(
+    tdigests: Optional[list],
+    bins: int,
+    hist_range: Optional[tuple],
+    size: int,
+    shape: tuple,
+    workers: int,
+    checkpoint_file_fn: Callable[[int, int], str],
+    logger: logging.Logger,
+    mask: Optional[np.ndarray | xr.DataArray] = None,
+) -> Tuple[np.ndarray, np.ndarray]:
+    """Convert TDigests into histograms and reshape to the original spatial grid.
 
-    In MP mode (opa.workers > 1), this function loads TDigests from worker
-    checkpoint files, computes histograms per worker as NDArrays, and then
-    efficiently concatenates them, avoiding TDigest serialization.
+    In MP mode (``workers > 1``), loads TDigests from worker checkpoint files
+    and computes histograms in parallel via memory-mapped output arrays.
 
-    Arguments
+    Parameters
     ----------
-    opa : Opa class
-    opa.request.bins : int or array_like, optional
-            If ``bins`` is an int, it defines the number of equal
-            width bins in the given range. If ``bins`` is an array_like,
-            the values define the edges of the bins (rightmost edge
-            inclusive), allowing for non-uniform bin widths. The default
-            is 10.
+    tdigests : list of TDigest or None
+        Cumulative TDigest objects (used only in serial mode).
+    bins : int
+        Number of histogram bins (or array of bin edges).
+    hist_range : tuple or None
+        ``(min, max)`` range for histogram.
+    size : int
+        Total number of spatial grid points.
+    shape : tuple
+        Shape of the data source tail.
+    workers : int
+        Number of parallel workers (1 = serial mode).
+    checkpoint_file_fn : callable
+        ``(worker_id, n_workers) -> path`` factory for per-worker checkpoint files.
+    logger : Logger
+        Logger for debug output.
 
     Returns
-    ---------
-    opa.statistics.histogram_cum: numpy array with the same shape as the
-            original grid (+ one extra dimension of length opa.request.bins)
-            that contains the cumulative count for every bin.
-    opa.statistics.histogram_bin_edges_cum: numpy array with the same shape
-            as theoriginal grid (+ one extra dimension of length opa.request
-            .bins + 1)that contains the edges for all the bins. This needs to be
-            one longer in the extra dimension.
+    -------
+    tuple of (np.ndarray, np.ndarray)
+        ``(hist_counts, hist_edges)`` each with shape ``(1, bins[+1], *spatial_dims)``.
     """
-    bins = opa.request.bins
-    size_data_source = opa.data_set_info.size_data_source_tail
-    shape_data_source = opa.data_set_info.shape_data_source_tail
-    assert size_data_source is not None
-    assert shape_data_source is not None
-    # TODO: Set default when parsing request
-    if bins is None:
-        bins = 10
+    assert size is not None
+    assert shape is not None
 
-    # Handle MP mode (workers > 1) - compute histograms per worker as NDArrays
-    if opa.workers > 1:
-        hist_counts, hist_edges = _finalize_histogram_mp(opa, bins, size_data_source)
+    if workers > 1:
+        hist_counts, hist_edges = _finalize_histogram_mp(
+            checkpoint_file_fn, bins, hist_range, workers, size
+        )
     else:
-        # Serial mode: use existing logic with tdigests from cumulative
-        tdigests = opa.statistics.cumulative["tdigest"]
         if tdigests is None:
             raise RuntimeError(
-                "tdigests is None. This should have been populated during initialization. "
-                f"checkpoint_filepath={opa.request.checkpoint_filepath}, workers={opa.workers}"
+                "tdigests is None. This should have been populated during initialization."
             )
         size_digests = len(tdigests)
-
         hist_counts = np.empty((bins, size_digests), dtype=np.int32)
-        hist_edges = np.empty(((bins + 1), size_digests), dtype=np.float64)
-        with_pbar = opa.logger.isEnabledFor(logging.DEBUG)
+        hist_edges = np.empty((bins + 1, size_digests), dtype=np.float64)
+        with_pbar = logger.isEnabledFor(logging.DEBUG)
         for j, tdigest in tqdm(
             enumerate(tdigests),
             desc="Extracting histogram from digests",
             disable=not with_pbar,
         ):
-            histogram, bin_edges = tdigest.histogram(
-                bins=bins,
-                range=opa.request.range,
-            )
+            histogram, bin_edges = tdigest.histogram(bins=bins, range=hist_range)
             hist_counts[:, j] = histogram
             hist_edges[:, j] = bin_edges
 
+    # Scatter values back into the full spatial grid if a mask is present
+    final_size_counts = [bins, *shape[1:]]
+    final_size_edges = [bins + 1, *shape[1:]]
+
+    if mask is not None:
+        total_spatial = int(np.prod(shape[1:]))
+        flat_mask = np.asarray(mask).ravel().astype(bool)
+
+        full_counts = np.zeros((bins, total_spatial), dtype=hist_counts.dtype)
+        full_counts[:, flat_mask] = hist_counts
+        hist_counts = full_counts.reshape(final_size_counts)
+
+        full_edges = np.full((bins + 1, total_spatial), np.nan)
+        full_edges[:, flat_mask] = hist_edges
+        hist_edges = full_edges.reshape(final_size_edges)
+    else:
+        hist_counts = np.reshape(hist_counts, final_size_counts)
+        hist_edges = np.reshape(hist_edges, final_size_edges)
+
     # Add axis for time
-    final_size_counts = [bins, *shape_data_source[1:]]
-    final_size_edges = [bins + 1, *shape_data_source[1:]]
-
-    hist_counts = np.reshape(hist_counts, final_size_counts)
-    hist_edges = np.reshape(hist_edges, final_size_edges)
-
     hist_counts = np.expand_dims(hist_counts, axis=0)
     hist_edges = np.expand_dims(hist_edges, axis=0)
-    return (hist_counts, hist_edges)
+    return hist_counts, hist_edges
 
 
-def finalize_histogram_mpi(opa: "Opa") -> Tuple[NDArray, NDArray]:
-    """MPI version of finalize_histogram. Distributes tdigest processing across ranks
-    and gathers results on rank 0.
+def finalize_histogram_mpi(
+    tdigests: list,
+    bins: int,
+    hist_range: Optional[tuple],
+    size: int,
+    shape: tuple,
+    mask: Optional[np.ndarray | xr.DataArray] = None,
+) -> Optional[Tuple[np.ndarray, np.ndarray]]:
+    """MPI version of finalize_histogram.
+
+    Distributes TDigest processing across MPI ranks and gathers results on
+    rank 0.
+
+    Parameters
+    ----------
+    tdigests : list of TDigest
+        Cumulative TDigest objects (each rank processes its local slice).
+    bins : int
+        Number of histogram bins.
+    hist_range : tuple or None
+        Range for histogram.
+    size : int
+        Total number of spatial grid points.
+    shape : tuple
+        Shape of the data source tail.
 
     Returns
     -------
-    tuple or (None, None)
-        (histogram_counts, bin_edges) on rank 0, (None, None) on other ranks
+    tuple of (np.ndarray, np.ndarray) or None
+        On rank 0: ``(hist_counts, hist_edges)`` each with shape
+        ``(1, bins[+1], *spatial_dims)``.
+        On non-root ranks: ``None``.
     """
-    bins = opa.request.bins
-    size_data_source = opa.data_set_info.size_data_source_tail
-    shape_data_source = opa.data_set_info.shape_data_source_tail
-
-    if size_data_source is None or shape_data_source is None:
+    if size is None or shape is None:
         raise ValueError(
             "Data source size and shape must be set before MPI finalization"
         )
 
     if bins is None:
-        bins = 10  # Fallback
+        bins = 10
 
-    # Get MPI indices for this rank
-    start_index, end_index = MPI_get_indices(size_data_source)
+    start_index, end_index = MPI_get_indices(size)
 
-    # Build local histograms
     if start_index is None or end_index is None:
         local_width = 0
         hist_counts = np.empty((bins, 0), dtype=np.int32)
@@ -295,35 +294,24 @@ def finalize_histogram_mpi(opa: "Opa") -> Tuple[NDArray, NDArray]:
         hist_counts = np.empty((bins, local_width), dtype=np.int32)
         hist_edges = np.empty((bins + 1, local_width), dtype=np.float64)
 
-        # Process local tdigests
-        tdigests = opa.statistics.cumulative["tdigest"]
         local_tdigests = tdigests[start_index:end_index]
         for j, tdigest in enumerate(local_tdigests):
             if tdigest is None:
                 raise RuntimeError(
-                    f"TDigest at index {start_index + j} is None "
-                    "- initialization failed"
+                    f"TDigest at index {start_index + j} is None - initialization failed"
                 )
-            histogram, bin_edges = tdigest.histogram(
-                bins=bins,
-                range=opa.request.range,
-            )
+            histogram, bin_edges = tdigest.histogram(bins=bins, range=hist_range)
             hist_counts[:, j] = histogram
             hist_edges[:, j] = bin_edges
 
-    # Gather widths and index ranges across all ranks
     local_widths = MPI_COMM.allgather(local_width)
     start_end = (start_index or 0, end_index or 0)
     all_start_end = MPI_COMM.allgather(start_end)
 
-    # Prepare receive buffers and metadata on root
     if MPI_RANK == 0:
-        total_spatial_points = size_data_source
-        # Flattened receive buffers
-        global_hist_counts = np.empty(bins * total_spatial_points, dtype=np.int32)
-        global_hist_edges = np.empty(
-            (bins + 1) * total_spatial_points, dtype=np.float64
-        )
+        # Gather buffers match actual data size (may be smaller than full grid when masked)
+        global_hist_counts = np.empty(bins * size, dtype=np.int32)
+        global_hist_edges = np.empty((bins + 1) * size, dtype=np.float64)
 
         recvcounts_hist = [bins * w for w in local_widths]
         recvcounts_edges = [(bins + 1) * w for w in local_widths]
@@ -337,11 +325,9 @@ def finalize_histogram_mpi(opa: "Opa") -> Tuple[NDArray, NDArray]:
         displs_hist = None
         displs_edges = None
 
-    # Use explicit MPI datatypes for safety
     mpi_dtype_counts = MPI.INT32_T
     mpi_dtype_edges = MPI.DOUBLE
 
-    # Gatherv histogram counts
     MPI_COMM.Gatherv(
         sendbuf=hist_counts.ravel(),
         recvbuf=(
@@ -353,7 +339,6 @@ def finalize_histogram_mpi(opa: "Opa") -> Tuple[NDArray, NDArray]:
         root=0,
     )
 
-    # Gatherv histogram edges
     MPI_COMM.Gatherv(
         sendbuf=hist_edges.ravel(),
         recvbuf=(
@@ -366,9 +351,8 @@ def finalize_histogram_mpi(opa: "Opa") -> Tuple[NDArray, NDArray]:
     )
 
     if MPI_RANK == 0:
-        # Reconstruct flattened spatial layout
-        flat_counts = np.empty((bins, size_data_source), dtype=np.int32)
-        flat_edges = np.empty((bins + 1, size_data_source), dtype=np.float64)
+        flat_counts = np.empty((bins, size), dtype=np.int32)
+        flat_edges = np.empty((bins + 1, size), dtype=np.float64)
 
         offset_counts = 0
         offset_edges = 0
@@ -384,18 +368,91 @@ def finalize_histogram_mpi(opa: "Opa") -> Tuple[NDArray, NDArray]:
             offset_counts += bins * w
             offset_edges += (bins + 1) * w
 
-        # Final shape check & reshape
-        final_shape_counts = [bins, *shape_data_source[1:]]
-        final_shape_edges = [bins + 1, *shape_data_source[1:]]
-        assert flat_counts.size == np.prod(final_shape_counts)
-        assert flat_edges.size == np.prod(final_shape_edges)
+        final_shape_counts = [bins, *shape[1:]]
+        final_shape_edges = [bins + 1, *shape[1:]]
 
-        hist_counts = flat_counts.reshape(final_shape_counts)
-        hist_edges = flat_edges.reshape(final_shape_edges)
+        # Scatter values back into the full spatial grid if a mask is present
+        if mask is not None:
+            total_spatial = int(np.prod(shape[1:]))
+            flat_mask = np.asarray(mask).ravel().astype(bool)
 
-        # Add time dimension
-        hist_counts = np.expand_dims(hist_counts, axis=0)
-        hist_edges = np.expand_dims(hist_edges, axis=0)
-        return hist_counts, hist_edges
+            full_counts = np.zeros((bins, total_spatial), dtype=np.int32)
+            full_counts[:, flat_mask] = flat_counts
+            hist_counts = full_counts.reshape(final_shape_counts)
 
-    return None, None
+            full_edges = np.full((bins + 1, total_spatial), np.nan)
+            full_edges[:, flat_mask] = flat_edges
+            hist_edges = full_edges.reshape(final_shape_edges)
+        else:
+            assert flat_counts.size == np.prod(final_shape_counts)
+            assert flat_edges.size == np.prod(final_shape_edges)
+            hist_counts = flat_counts.reshape(final_shape_counts)
+            hist_edges = flat_edges.reshape(final_shape_edges)
+
+    return None
+
+
+class HistogramComputer(TdigestComputer):
+    """Computer for the histogram statistic."""
+
+    stat_key = "histogram"
+
+    def __init__(
+        self, bins: int, range_: Optional[Tuple[float, float]], **kwargs
+    ) -> None:
+        super().__init__(**kwargs)
+        self.bins = bins
+        self.range_ = range_
+
+    def finalize(
+        self,
+        cum: "TdigestComputer.Cumulative",
+        data_set_info: DatasetInfo,
+        workers: int,
+        logger: Logger,
+    ) -> Optional[Tuple[np.ndarray, np.ndarray]]:
+        if MPI_LAUNCHED:
+            logger.debug("Finalize function: finalize_histogram_mpi")
+            return finalize_histogram_mpi(
+                cum.tdigest,
+                self.bins,
+                self.range_,
+                data_set_info.spacial_size,
+                data_set_info.spacial_shape,
+                data_set_info.mask,
+            )
+        logger.debug("Finalize function: finalize_histogram")
+        return finalize_histogram(
+            cum.tdigest,
+            self.bins,
+            self.range_,
+            data_set_info.spacial_size,
+            data_set_info.spacial_shape,
+            workers,
+            self.checkpoint_file_for_worker,
+            logger,
+            data_set_info.mask,
+        )
+
+    def build_wireframe(
+        self,
+        wireframe: xr.DataArray,
+        cum: "TdigestComputer.Cumulative",
+    ) -> Tuple[xr.DataArray, xr.DataArray]:
+        """Create wireframes for histogram bin counts and bin edges."""
+        return (
+            wireframe.expand_dims(dim={"bin_count": self.bins}, axis=1),
+            wireframe.expand_dims(dim={"bin_edges": self.bins + 1}, axis=1),
+        )
+
+    @classmethod
+    def from_request(cls, request: Request) -> HistogramComputer:
+        return cls(
+            bins=request.bins,
+            range_=request.range,
+            compression=request.compression,
+            checkpoint_filepath=request.checkpoint_filepath,
+            checkpoint_file_for_worker=request.checkpoint_file_for_worker,
+            variable=request.variable,
+            stat_value=str(request.stat),
+        )

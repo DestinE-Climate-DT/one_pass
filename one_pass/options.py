@@ -60,7 +60,15 @@ class StatKey(str, _EnumValuesMixin, Enum):
         Sum of values
     IAMS : str
         Incremental Annual Maximum Statistic
+    MDC: str
+        Mean Diurnal Cycle: The average value for each hour of the day, across multiple days
     """
+
+    def __str__(self) -> str:
+        return self.value
+
+    def __format__(self, format_spec: str) -> str:
+        return format(self.value, format_spec)
 
     MEAN = "mean"
     STD = "std"
@@ -74,6 +82,7 @@ class StatKey(str, _EnumValuesMixin, Enum):
     BIAS_CORRECTION = "bias_correction"
     SUM = "sum"
     IAMS = "iams"
+    MDC = "mdc"
 
 
 class FrequencyKey(str, _EnumValuesMixin, Enum):

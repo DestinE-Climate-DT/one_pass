@@ -42,7 +42,7 @@ The functionality of all the keys are outlined below.
 Statistics
 ----------
 
-The ``stat`` key defines which statistic you wish to compute on the streamed climate data. The one_pass package can only compute one statistic per request. The following options for ``stat`` are supported:
+The ``stat`` key defines which statistic you wish to compute on the streamed climate data. The one_pass package can only compute one statistic per request. The following built-in options for ``stat`` are supported:
 
  ============================ ==================================
   Stat                         Meaning
@@ -55,10 +55,25 @@ The ``stat`` key defines which statistic you wish to compute on the streamed cli
   ``"min"``                    Minimum
   ``"max"``                    Maximum
   ``"iams"``                   Intensity annual maximum series
+ ``"mdc"``                    Mean diurnal cycle
   ``"percentile"``             Percentile
   ``"histogram"``              Histogram
   ``"raw"``                    No statistic computed
  ============================ ==================================
+
+In addition to the built-in options above, users may define and register **custom statistics** using the :class:`~one_pass.statistics.registry.StatRegistry`.  Any plain string that has been registered with ``stat_registry`` before constructing a :class:`~one_pass.request.Request` is a valid value for ``stat``::
+
+    from one_pass import stat_registry
+    from one_pass.statistics.library import StatComputer, BaseCumulative
+
+    class RmsComputer(StatComputer):
+        stat_key = "rms"
+        ...
+
+    stat_registry.register(RmsComputer)
+    request = {"stat": "rms", ...}
+
+See :doc:`custom_statistics` for the full interface reference and worked examples.
 
 We use the folling definitions in the mathematical descriptions of the algorithms below:
 
@@ -185,10 +200,14 @@ Percentile (``"percentile"``)
 
 The ``"percentile"`` statistic has an optional key:value pair ``"percentile_list" : [0.2, 0.5]`` where the list contains the requested percentiles between the values of ``[0,1]``. The list can be as long as you like but must be comma seperated. If you want the whole distribution, so all the percentiles from ``[0,1]``, leave the list empty ``[]``. If this key:value pair is not provided, the package will default to the full distribution ``[]``. There will be a new dimension in the produced xr.Dataset that will correspond to the number of requested percentiles. If you request the full distribution, this will correspond to 100 variables, one for each percentile from 0.01 to 1. This statistic makes use of the `T-Digest algorithm <https://www.sciencedirect.com/science/article/pii/S2665963820300403>`__ using the `implementation <https://github.com/dask/crick/tree/0.0.4>`__.
 
+You may optionally pass ``"mask"`` to restrict updates to a spatial subdomain; see :doc:`spatial_masking`.
+
 Histogram (``"histogram"``)
 ^^^^^^^^^^^^^^^^^^^^^^^^^^^
 
 The ``"histogram"`` statistic uses the same t-digest algorithm as given in the percentiles statistic. This statistic has the optional key:value pair ``"bins" : int``, which sets the number of bins you would like. If this is not set, or set to None, the one_pass will default to 10. Unlike the other statistics, ``"histogram"`` will provide two output files, both in memory and saved to disk if ``"save" : True``. The first will be a netCDF of the bin counts, so the number of values in each bin. If saved, this will have the file name ``timestamp_variable_histogram_stat_freq_bin_counts.nc``, where date will correspond to the date or dates that the data spans and stat_freq is the requested frequency of the statistic (see below). The second netCDF file will correspond to the bin_edges and will have a file name ``timestamp_variable_histogram_stat_freq_bin_edges.nc``. The reason they provided in seperate files is that bin_edges will have one dimension ``bin_edges`` of ``length(bin_count) + 1``.
+
+Optional spatial masking via ``"mask"`` is supported for histograms; see :doc:`spatial_masking`.
 
 Intensity annual maximum series (``"iams"``)
 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
@@ -225,6 +244,19 @@ The maximum of value from the set :math:`X_W` is compared to the maximum value o
 The two pass equivalent of the rolling summations is given by `xr.DataArray.rolling <https://docs.xarray.dev/en/stable/generated/xarray.DataArray.rolling.html>`__.
 
 For this statistic, you must set both ``"stat_freq"`` and ``"output_freq"`` to ``"annually"``.
+
+Mean Diurnal Cycle (``"mdc"``)
+^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+The mean diurnal cycle statistic (written as ``"mdc"``) computes the mean value for each **time-of-day bin** across the full aggregation period. The number of bins is determined by the request ``time_step`` (in minutes):
+
+.. math::
+
+   N_{bins} = \frac{1440}{\text{time_step}}
+
+For example, for hourly data (``time_step: 60``) the output contains 24 bins (one per hour of day). For half-hourly data (``time_step: 30``) the output contains 48 bins.
+
+The output dataset includes a new dimension ``diurnal`` whose coordinate values are **hours since midnight** (e.g. ``0, 1, ..., 23`` for hourly input).
 
 Raw (``"raw"``)
 ^^^^^^^^^^^^^^^
@@ -301,6 +333,19 @@ Compression
 
 The request key ``"compression"`` refers to the ``compression`` parameter used in TDigest objects. It must be of type float, and defaults to 1.0. It is only used for the ``stat`` options ``"histogram"`` and ``"percentile"``
 
+Spatial mask
+------------
+
+The optional key ``"mask"`` supplies a path to a boolean spatial mask. It is only valid when ``"stat"`` is ``"histogram"`` or ``"percentile"``. Other statistics will raise an error if ``mask`` is set.
+
+ ========================== =========== ================== ==========================================================================================================================================
+  Request key                Type        Default            Description
+ ========================== =========== ================== ==========================================================================================================================================
+  ``mask``                   ``str``     ``None``           Path to a mask file. ``True`` (or 1) includes a grid point in the T-Digest update; ``False`` (or 0) excludes it. Supported formats: ``.npy`` (2D ``lat`` × ``lon`` array) and ``.nc`` (variable ``mask`` with ``lat``/``lon`` dimensions; coordinates must match the input data).
+ ========================== =========== ================== ==========================================================================================================================================
+
+Masked-out locations appear as ``NaN`` in percentile output and as ``0`` (bin counts) or ``NaN`` (bin edges) in histogram output. The finalized dataset includes a ``mask`` variable when this key is used. See :doc:`spatial_masking` for examples and validation rules.
+
 Opa initialization options
 ---------------------------
 
@@ -355,26 +400,60 @@ Save Filepath
 Bias adjustment keys
 --------------------
 
-Since version v0.7.0, the One_Pass package allows for bias adjustment along with aggregation of data through the optional dependency :ref:`bias_adjustment<https://earth.bsc.es/gitlab/digital-twins/de_340-2/bias_adjustment>`.
+Since version v0.7.0, the One_Pass package allows for bias adjustment along with aggregation of data through the optional dependency :ref:`bias_adjustment<https://gitlab.earth.bsc.es/digital-twins/de_340-3/bias_adjustment>` (``bias_corr`` v0.5.8 via ``pip install '.[ba]'``).
 
-With the package installed, extend the opa request with the following keys:
+With the package installed, extend the opa request with the following keys (aligned with ``bias_corr`` v0.5.8):
 
- ========================== =========== ================== ==========================================================================================================================================
-  Request key                Type        Default            Description
- ========================== =========== ================== ==========================================================================================================================================
-  ``bias_adjust``            ``bool``    ``False``          Set to ``True`` to enable bias adjustment. Otherwise, the rest of the keys are ignored
-  ``ba_reference_dir``       ``str``     ``None``           Optional. Directory where the reference tdigest pkl files are stored
-  ``ba_lower_threshold``     ``float``   ``-np.inf``        Prevent application of bias adjustment on values beyond this threshold
-  ``ba_non_negative``        ``bool``    ``False``          Force non-negativity of variable
-  ``ba_agg_method``          ``str``     ``"sum"``          Method to do perform daily aggregation (available options: ``"sum"`` and ``"mean"``)
-  ``ba_future_method``       ``str``     ``"additive"``     Method to use for future bias adjustment (available options: ``"additive"`` and ``"multiplicative"``)
-  ``ba_future_weight``       ``float``   1                  Weight to be applied to future values in tdigests, in order to 'wash out' historical t-digest
-  ``ba_future_start_date``   ``str``     ``"9999-12-31"``   When future starts. String in format YYYY-MM-DD. Default means "no future"
-  ``ba_detrend``             ``bool``    ``False``          Detrend variable prior to quantile regression
-  ``ba_detrend_skip_years``  ``int``     10                 Number of years to not detrend at the beginning
-  ``ba_transform_method``    ``str``     ``None``           Optional. Transformation method to apply to data. Currently, one of: ``None``, ``"log"``.
-  ``ba_ref_trend_year``      ``int``     ``None``           Optional. Year to evaluate the reference trend. Needed if ``ba_detrend`` is ``True``. By default, uses the start year of the simulation.
- ========================== =========== ================== ==========================================================================================================================================
+ =========================== =========== ================== ==========================================================================================================================================
+  Request key                 Type        Default            Description
+ =========================== =========== ================== ==========================================================================================================================================
+  ``bias_adjust``             ``bool``    ``False``          Set to ``True`` to enable bias adjustment. Otherwise, the rest of the keys are ignored
+  ``ba_reference_dir``        ``str``     ``None``           Directory where reference TDigest pickle files are stored (required if ``bias_adjust``)
+  ``ba_lower_threshold``      ``float``   ``-np.inf``        Exclude values below this threshold from bias adjustment
+  ``ba_non_negative``         ``bool``    ``False``          Force non-negative corrected values
+  ``ba_agg_method``           ``str``     ``"sum"``          Daily aggregation for sub-daily data: ``"sum"`` or ``"mean"``
+  ``ba_future_method``        ``str``     ``"additive"``     Future adjustment: ``"additive"`` or ``"multiplicative"``
+  ``ba_future_weight``        ``float``   1                  Weight for future values in TDigest blending
+  ``ba_future_start_date``    ``str``     ``"9999-12-31"``   Start of future period (``YYYY-MM-DD``); default means no future branch
+  ``ba_detrend``              ``bool``    ``False``          Detrend before quantile mapping
+  ``ba_detrend_skip_years``   ``int``     10                 Years skipped while the detrend regression builds up (see note below)
+  ``ba_detrend_method``       ``str``     ``"centered"``     Detrending convention: ``"centered"`` or ``"anchored"``
+  ``ba_detrend_start_year``   ``int``     ``None``           Reference year for ``anchored`` detrending
+  ``ba_detrend_slope_file``   ``str``     ``None``           NetCDF with external slopes (variable ``slope``)
+  ``ba_transform_method``     ``str``     ``None``           Transformation: ``None`` or ``"log"``
+  ``ba_ref_trend_year``       ``int``     ``None``           Year to evaluate reference trend when reference used detrending
+  ``ba_correct_dry_days``     ``bool``    ``False``          Dry-day fraction correction (reference TDigests need dry-day counting)
+  ``ba_future_dry_day_weight`` ``int``    10                  Weight for future dry-day statistics
+  ``ba_dry_day_criteria``     ``bool``    ``False``          Cap dry-day correction (requires ``ba_correct_dry_days``)
+  ``ba_min_wet_fraction``     ``float``   0.15               Minimum model wet fraction (criterion 1)
+  ``ba_max_dry_day_factor``   ``float``   2.0                Maximum dry-day factor (criterion 2)
+  ``ba_max_output``           ``float``   ``500/3600``       Maximum output in data units, kg m\ :sup:`-2` s\ :sup:`-1` (criterion 3)
+  ``ba_cluster``              ``bool``    ``False``          Use pre-estimated cluster model TDigests (evaluate-only mapping)
+ =========================== =========== ================== ==========================================================================================================================================
+
+``save_filepath`` must be set when ``bias_adjust`` is enabled. Model TDigests and detrend restart files are written under ``<save_filepath>/ba``.
+
+Detrending conventions
+~~~~~~~~~~~~~~~~~~~~~~
+
+Use the same ``ba_detrend_method`` (and ``ba_detrend_start_year`` or ``ba_detrend_slope_file`` when applicable) as when estimating reference TDigests with ``bias_corr_est``. The reference detrend restart file ``<variable>_detrend.pkl`` in ``ba_reference_dir`` records the convention used for the reference.
+
+**``ba_detrend_skip_years``:** One_Pass defaults to **10** so early simulation years with abnormal weather can be excluded from the regression. The ``bias_corr`` library default is **2** (the minimum for a linear trend). Set ``ba_detrend_skip_years: 2`` to match ``bias_corr`` README examples.
+
+Dry-day correction
+~~~~~~~~~~~~~~~~~~
+
+Enable ``ba_correct_dry_days`` only if reference (and model) TDigests were created with ``bias_corr_est --correct_dry_days``. Optional ``ba_dry_day_criteria`` applies wet-fraction, factor, and output caps (``bias_corr_map --dry_day_criteria``).
+
+Cluster (index-flood) model TDigests
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+Set ``ba_cluster: True`` when model historical/future TDigests under ``<save_filepath>/ba`` were produced with ``bias_corr_est --cluster_file`` (reference TDigests remain per-cell). One_Pass calls ``bias_corr`` in **evaluate-only** mode: cluster TDigests are read but not updated during streaming. Cluster id files and ``--cluster_scaling`` are configured offline, not via OPA request keys.
+
+Streaming and detrending
+~~~~~~~~~~~~~~~~~~~~~~~~
+
+One_Pass always invokes ``bias_corr`` with ``stream=True``. See the `bias_adjustment README <https://gitlab.earth.bsc.es/digital-twins/de_340-3/bias_adjustment>`_ section *Streaming data and detrending* before enabling ``ba_detrend`` in long incremental workflows.
 
 .. note::
 

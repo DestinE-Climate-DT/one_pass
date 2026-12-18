@@ -5,7 +5,7 @@ from __future__ import annotations
 from dataclasses import asdict, dataclass, fields
 from logging import Logger
 from pathlib import Path
-from typing import Any, Dict, Literal, Mapping, Optional, Sequence, Tuple
+from typing import Any, Dict, Literal, Mapping, Optional, Sequence, Tuple, Union
 import os
 import yaml
 
@@ -88,6 +88,16 @@ class Request:  # pylint: disable=R0902
     compression : int, optional
         Compression parameter for TDigest objects. Used for "histogram" or
         "percentile" statistics. Defaults to 1.
+    mask: str | Path, optional
+        Path to the mask file. Supported formats:
+
+        * ``.npy`` – NumPy boolean (or 0/1) array of shape ``(lat, lon)``.
+        * ``.nc``  – NetCDF file containing a ``mask`` variable with ``lat``
+          and ``lon`` dimensions. When a .nc mask is used the incoming data
+          coordinates must match those of the mask exactly.
+
+        In both cases the mask is cast to bool and the data spatial shape must
+        match the mask shape.
     bias_adjust : bool, default False
         Whether to apply bias adjustment to input data.
     ba_reference_dir : str, optional
@@ -108,7 +118,32 @@ class Request:  # pylint: disable=R0902
     ba_detrend : bool, default False
         Whether to detrend the variable.
     ba_detrend_skip_years : int, default 10
-        Number of years to skip at the beginning for detrending.
+        Number of years to skip at the beginning for detrending (``bias_corr``
+        library default is 2; One_Pass uses 10 unless overridden).
+    ba_detrend_method : {"centered", "anchored"}, default "centered"
+        Detrending convention; must match reference ``*_detrend.pkl``.
+    ba_detrend_start_year : int, optional
+        Reference year for ``anchored`` detrending.
+    ba_detrend_slope_file : str, optional
+        NetCDF file with external trend slopes (variable ``slope``).
+    ba_correct_dry_days : bool, default False
+        Apply dry-day fraction correction (requires reference TDigests estimated
+        with dry-day counting).
+    ba_future_dry_day_weight : int, default 10
+        Weight for future dry-day correction in TDigests.
+    ba_dry_day_criteria : bool, default False
+        Apply wet-fraction and output caps to dry-day correction (requires
+        ``ba_correct_dry_days``).
+    ba_min_wet_fraction : float, default 0.15
+        Minimum model wet fraction per cell/month for dry-day criteria.
+    ba_max_dry_day_factor : float, default 2.0
+        Maximum dry-day multiplicative factor when criteria are enabled.
+    ba_max_output : float, default 500/3600
+        Maximum corrected output in data units when criteria are enabled
+        (500 mm/h in kg m-2 s-1).
+    ba_cluster : bool, default False
+        Use pre-estimated cluster (index-flood) model TDigests under
+        ``{save_filepath}/ba`` (evaluate-only; no in-stream TDigest updates).
     bins : int or array-like, optional
         Number of bins or bin edges for "histogram" statistic.
     range : tuple of float, optional
@@ -125,7 +160,7 @@ class Request:  # pylint: disable=R0902
     """
 
     # TODO: Check what variables from the following shouldn't be optional
-    stat: StatKey
+    stat: Union[StatKey, str]
     time_step: int
     variable: str
     checkpoint: bool
@@ -139,6 +174,7 @@ class Request:  # pylint: disable=R0902
     checkpoint_filepath: Optional[str] = None  # NOTE: Required if checkpoint is True
     save_filepath: Optional[str] = None  # NOTE: Required if save is True
     compression: Optional[int] = None
+    mask: Optional[str | Path] = None
     bias_adjust: bool = False
     # Optional variables, when bias_adjust is True
     ba_reference_dir: str = None
@@ -150,6 +186,16 @@ class Request:  # pylint: disable=R0902
     ba_future_start_date: str = "9999-12-31"
     ba_detrend: bool = False
     ba_detrend_skip_years: int = 10
+    ba_detrend_method: Literal["centered", "anchored"] = "centered"
+    ba_detrend_start_year: Optional[int] = None
+    ba_detrend_slope_file: Optional[str] = None
+    ba_correct_dry_days: bool = False
+    ba_future_dry_day_weight: int = 10
+    ba_dry_day_criteria: bool = False
+    ba_min_wet_fraction: float = 0.15
+    ba_max_dry_day_factor: float = 2.0
+    ba_max_output: float = 500.0 / 3600.0
+    ba_cluster: bool = False
     ba_transform_method: Optional[str] = None
     ba_ref_trend_year: Optional[int] = None
     # Optional variables, for specific stats
@@ -165,12 +211,16 @@ class Request:  # pylint: disable=R0902
 
     def __post_init__(self):
         logger = self._logger
-        self.stat = StatKey(self.stat)
+        try:
+            self.stat = StatKey(self.stat)
+        except ValueError:
+            pass  # custom stat – kept as a plain string
         _validate_freqs(self, logger=logger)
         _validate_filepaths(self)
         _normalize_directories(self, logger=logger)
         _validate_types(self)
         _validate_mpi(self)
+        _validate_mask(self)
         check_request(self, logger=logger)
 
     def __repr__(self):
@@ -252,7 +302,9 @@ class Request:  # pylint: disable=R0902
         if missing_fields:
             raise RequestError(f"Fields missing: {', '.join(missing_fields)}.")
         if unrecognized_fields:
-            raise RequestError(f"Unrecognized fields: {', '.join(missing_fields)}.")
+            raise RequestError(
+                f"Unrecognized fields: {', '.join(unrecognized_fields)}."
+            )
         return cls(**user_request, _logger=logger)
 
     def _checkpoint_name_base(self) -> str:
@@ -459,9 +511,38 @@ def _validate_types(request: Request):
 
 
 def _validate_mpi(request: Request):
-    if MPI_LAUNCHED:
+    if MPI_LAUNCHED and isinstance(request.stat, StatKey):
+        # Only enforce the MPI restriction for built-in StatKey values.
+        # Custom (string) stats are responsible for their own MPI support.
         if request.stat not in (StatKey.HISTOGRAM, StatKey.PERCENTILE):
             raise RuntimeError(
                 f"OPA run with MPI only allowed for stats {StatKey.HISTOGRAM.value} and"
-                f"{StatKey.PERCENTILE.value}, but {request.stat.value()} was requested."
+                f"{StatKey.PERCENTILE.value}, but {request.stat.value} was requested."
             )
+
+
+_VALID_MASK_EXTENSIONS = (".npy", ".nc")
+
+
+def _validate_mask(request: Request):
+    if request.mask is None:
+        return
+    if not isinstance(request.mask, (str, Path)):
+        raise TypeError(
+            f"mask must be of type str or Path, but was '{type(request.mask).__name__}'."
+        )
+    if not os.path.isfile(request.mask):
+        raise FileNotFoundError(f"Mask file not found: {request.mask}")
+    ext = os.path.splitext(request.mask)[1].lower()
+    if ext not in _VALID_MASK_EXTENSIONS:
+        raise ValueError(
+            f"Mask file must be a .npy or .nc file, but got: {request.mask}"
+        )
+    if not os.path.getsize(request.mask) > 0:
+        raise ValueError(f"Mask file is empty: {request.mask}")
+    if request.stat not in (StatKey.HISTOGRAM, StatKey.PERCENTILE):
+        raise RequestError(
+            f"Mask can only be used for statistics {StatKey.HISTOGRAM.value} and"
+            f"{StatKey.PERCENTILE.value}, but {request.stat.value} was requested."
+        )
+    request.mask = Path(request.mask)

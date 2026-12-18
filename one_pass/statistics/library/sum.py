@@ -1,93 +1,81 @@
 """One-Pass sum library."""
 
-# pylint: disable=W0613
+# pylint: disable=W0613,R0903,R0913,R0914,R0915,R0917
 
-from typing import TYPE_CHECKING
+from __future__ import annotations
+
+from logging import Logger
+from typing import Optional, TYPE_CHECKING
 
 import numpy as np
 import xarray as xr
 
+from one_pass.datasetinfo import DatasetInfo
+from one_pass.mpi import MPI_LAUNCHED, MPI_RANK
+from one_pass.request import Request
+from .base import BaseCumulative, StatComputer
+
 if TYPE_CHECKING:
-    from one_pass.opa import Opa
+    from one_pass.time.opa_time import OpaTime
 
 
-def preprocess_sum(opa: "Opa", data_source: xr.DataArray, weight: int) -> xr.DataArray:
-    """Preprocess data for sum calculation.
+class SumComputer(StatComputer):
+    """Computer for the sum statistic."""
 
-    Arguments
-    ---------
-    opa : Opa class
-    data_source : incoming data chunk
-    weight : length of time dimension of incoming data chunk
+    stat_key = "sum"
 
-    Returns
-    ---------
-    Processed data source
-    """
-    if weight > 1:
-        ax_num = data_source.get_axis_num("time")
-        data_source = np.sum(data_source, axis=ax_num, keepdims=True)
-    return data_source
+    class Cumulative(BaseCumulative):
+        """Cumulative state for the sum statistic."""
 
+        def __init__(self, shape: tuple) -> None:
+            self.sum: np.ndarray = np.zeros(shape, dtype=np.float64)
 
-def calculate_sum(opa: "Opa", data_source: xr.DataArray, weight: int) -> float:
-    """Main sum calculation logic.
+    @classmethod
+    def make_cumulative(
+        cls, request: Request, shape: tuple
+    ) -> "SumComputer.Cumulative":
+        return cls.Cumulative(shape)
 
-    Arguments
-    ---------
-    opa : Opa class
-    data_source : incoming data chunk
-    weight : length of time dimension of incoming data chunk
+    def _preprocess(self, data_source: xr.DataArray, weight: int) -> xr.DataArray:
+        """Sum over the time axis when the chunk spans multiple timesteps."""
+        if weight > 1:
+            ax_num = data_source.get_axis_num("time")
+            data_source = np.sum(data_source, axis=ax_num, keepdims=True)
+        return data_source
 
-    Returns
-    ---------
-    Calculated sum value
-    """
-    cumulative = opa.statistics.cumulative
-    cumulative_sum = cumulative["sum"]
-    return cumulative_sum + data_source.data
+    def _calculate(
+        self,
+        prev_sum: np.ndarray,
+        data_source: xr.DataArray,
+        weight: int,
+    ) -> np.ndarray:
+        """Accumulate chunk total into the running sum."""
+        return prev_sum + data_source.data
 
+    def update(
+        self,
+        cum: "SumComputer.Cumulative",
+        data_source: xr.DataArray,
+        time: OpaTime,
+        data_set_info: DatasetInfo,
+        workers: int,
+        logger: Logger,
+    ) -> None:
+        weight = data_source.time.size
+        preprocessed = self._preprocess(data_source, weight)
+        cum.sum = self._calculate(cum.sum, preprocessed, weight)
 
-def postprocess_sum(opa: "Opa", result: float, weight: int) -> float:
-    """Update cumulative values with calculated sum.
+    def finalize(
+        self,
+        cum: "SumComputer.Cumulative",
+        data_set_info: DatasetInfo,
+        workers: int,
+        logger: Logger,
+    ) -> Optional[np.ndarray]:
+        if MPI_LAUNCHED and MPI_RANK != 0:
+            return None
+        return cum.sum
 
-    Arguments
-    ---------
-    opa : Opa class
-    result : Calculated sum value
-    weight : length of time dimension of incoming data chunk
-
-    Returns
-    ---------
-    Final sum value
-    """
-    cumulative = opa.statistics.cumulative
-    cumulative["sum"] = result
-    return result
-
-
-def update_sum(opa: "Opa", data_source: xr.DataArray, weight: int):
-    """Computes one pass sum with weight corresponding to the number
-    of timesteps being added. Also updates count.
-
-    Arguments
-    ---------
-    opa : Opa class
-    data_source : incoming data chunk
-    weight : length of time dimension of incoming data chunk
-
-    Returns
-    ---------
-    opa.time.count : updated with weight
-    opa.statistics.sum_cum : updated cumulative sum
-    """
-    # 1. Pre-processing
-    preprocessed_data = preprocess_sum(opa, data_source, weight)
-
-    # 2. Main calculation
-    result = calculate_sum(opa, preprocessed_data, weight)
-
-    # 3. Post-processing
-    final_result = postprocess_sum(opa, result, weight)
-
-    return final_result
+    @classmethod
+    def from_request(cls, request: Request) -> SumComputer:
+        return cls()

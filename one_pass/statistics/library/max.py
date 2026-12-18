@@ -1,121 +1,116 @@
 """One-Pass max library."""
 
-# pylint: disable=W0613
+# pylint: disable=W0613,R0903,R0913,R0914,R0915,R0917
 
-from typing import TYPE_CHECKING, Tuple
+from __future__ import annotations
+
+from logging import Logger
+from typing import Optional, Tuple, TYPE_CHECKING
 
 import numpy as np
 import xarray as xr
 
+from one_pass.datasetinfo import DatasetInfo
+from one_pass.mpi import MPI_LAUNCHED, MPI_RANK
 from one_pass.options import FrequencyKey
+from one_pass.request import Request
+from .base import BaseCumulative
+from .min import MinMaxComputer
 
 if TYPE_CHECKING:
-    from one_pass.opa import Opa
+    from one_pass.time.opa_time import OpaTime
 
 
-def preprocess_max(
-    opa: "Opa", data_source: xr.DataArray, weight: int
-) -> Tuple[np.ndarray, np.ndarray]:
-    """Extract chunk-level maxima and corresponding timestamps.
+class MaxComputer(MinMaxComputer):
+    """Computer for the maximum value statistic."""
 
-    Finds the maximum value and its timestamp for each spatial location
-    within the time dimension of the input chunk.
+    stat_key = "max"
 
-    Parameters
-    ----------
-    opa : Opa
-        OPA instance (unused but kept for consistency).
-    data_source : xr.DataArray
-        Input data chunk with time dimension.
-    weight : int
-        Number of time steps (unused but kept for consistency).
+    class Cumulative(BaseCumulative):
+        """Cumulative state for the maximum statistic."""
 
-    Returns
-    -------
-    tuple of (np.ndarray, np.ndarray)
-        Maximum values and their corresponding timestamps, both with shape (1, ...).
-    """
+        def __init__(self, shape: tuple) -> None:
+            unit = "ns"
+            self.max: np.ndarray = np.zeros(shape, dtype=np.float64)
+            self.timings: np.ndarray = np.full(
+                shape, np.datetime64("NaT", unit), dtype=f"datetime64[{unit}]"
+            )
 
-    # Axis index for "time" dim
-    ax_num = data_source.get_axis_num("time")
+    @classmethod
+    def make_cumulative(
+        cls, request: Request, shape: tuple
+    ) -> "MaxComputer.Cumulative":
+        return cls.Cumulative(shape)
 
-    # Convert to NumPy array for fast reductions
-    arr = data_source.values
-    times = data_source.time.values
+    def _preprocess(
+        self, data_source: xr.DataArray, weight: int
+    ) -> Tuple[np.ndarray, np.ndarray]:
+        """Extract chunk-level maxima and corresponding timestamps."""
+        ax_num = data_source.get_axis_num("time")
+        arr = data_source.values
+        times = data_source.time.values
 
-    # Argmax along time axis
-    max_index = np.argmax(arr, axis=ax_num)
+        max_index = np.argmax(arr, axis=ax_num)
+        max_values = np.max(arr, axis=ax_num, keepdims=True)
+        max_times = times[max_index][np.newaxis, ...]
+        return max_values, max_times
 
-    # Min values
-    max_values = np.max(arr, axis=ax_num, keepdims=True)
+    def _calculate(
+        self,
+        prev_max: np.ndarray,
+        prev_timings: np.ndarray,
+        preprocessed: Tuple[np.ndarray, np.ndarray],
+        weight: int,
+        count: int,
+        count_continuous: int,
+    ) -> Tuple[np.ndarray, np.ndarray]:
+        """Merge chunk maxima with cumulative state."""
+        data_source, data_source_time = preprocessed
 
-    # Corresponding timestamps - keep time dimension to match values
-    max_times = times[max_index][np.newaxis, ...]
+        has_previous = (self.stat_freq != FrequencyKey.CONTINUOUS and count > 0) or (
+            self.stat_freq == FrequencyKey.CONTINUOUS and count_continuous > 0
+        )
 
-    return max_values, max_times
+        if has_previous:
+            mask = data_source > prev_max
+            values = np.where(mask, data_source, prev_max)
+            times = np.where(mask, data_source_time, prev_timings)
+        else:
+            values = data_source
+            times = data_source_time
+        return values, times
 
+    def update(
+        self,
+        cum: "MaxComputer.Cumulative",
+        data_source: xr.DataArray,
+        time: OpaTime,
+        data_set_info: DatasetInfo,
+        workers: int,
+        logger: Logger,
+    ) -> None:
+        weight = data_source.time.size
+        preprocessed = self._preprocess(data_source, weight)
+        cum.max, cum.timings = self._calculate(
+            cum.max,
+            cum.timings,
+            preprocessed,
+            weight,
+            time.count,
+            time.count_continuous,
+        )
 
-def calculate_max(
-    opa: "Opa", preprocessed_data: Tuple[np.ndarray, np.ndarray], weight: int
-) -> Tuple[np.ndarray, np.ndarray]:
-    """Merge chunk maxima with cumulative state using NumPy ops."""
+    def finalize(
+        self,
+        cum: "MaxComputer.Cumulative",
+        data_set_info: DatasetInfo,
+        workers: int,
+        logger: Logger,
+    ) -> Optional[np.ndarray]:
+        if MPI_LAUNCHED and MPI_RANK != 0:
+            return None
+        return cum.max
 
-    data_source, data_source_time = preprocessed_data
-
-    has_previous = (
-        opa.request.stat_freq != FrequencyKey.CONTINUOUS and opa.time.count > 0
-    ) or (
-        opa.request.stat_freq == FrequencyKey.CONTINUOUS
-        and opa.time.count_continuous > 0
-    )
-
-    if has_previous:
-        cumulative = opa.statistics.cumulative
-        cumulative_max = cumulative["max"]
-        cumulative_timings = cumulative["timings"]
-        mask = data_source > cumulative_max
-        values = np.where(mask, data_source, cumulative_max)
-        times = np.where(mask, data_source_time, cumulative_timings)
-    else:
-        values = data_source
-        times = data_source_time
-
-    return values, times
-
-
-def postprocess_max(
-    opa: "Opa", result: Tuple[np.ndarray, np.ndarray], weight: int
-) -> Tuple[np.ndarray, np.ndarray]:
-    """Update cumulative values with results from this chunk."""
-
-    max_values, max_times = result
-    cumulative = opa.statistics.cumulative
-    cumulative["max"] = max_values
-    cumulative["timings"] = max_times
-
-    return max_values, max_times
-
-
-def update_max(opa: "Opa", data_source: xr.DataArray, weight: int):
-    """Update rolling maximum with new data chunk.
-
-    Maintains the maximum value and its timestamp across all data seen so far.
-
-    Parameters
-    ----------
-    opa : Opa
-        OPA instance containing cumulative statistics.
-    data_source : xr.DataArray
-        Input data chunk with time dimension.
-    weight : int
-        Number of time steps in the chunk.
-
-    Returns
-    -------
-    tuple of (np.ndarray, np.ndarray)
-        Updated maximum values and their timestamps.
-    """
-    preprocessed = preprocess_max(opa, data_source, weight)
-    result = calculate_max(opa, preprocessed, weight)
-    final_result = postprocess_max(opa, result, weight)
-    return final_result
+    @classmethod
+    def from_request(cls, request: Request) -> MaxComputer:
+        return cls(request.stat_freq)

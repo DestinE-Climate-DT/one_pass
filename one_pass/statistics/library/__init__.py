@@ -4,9 +4,11 @@ One-Pass statistics library
 This submodule contains functionality to update and compute different
 statistics in a One-Pass fashion, with the aid of the Opa class.
 
-Each of the modules in one_pass.statistics.library corresponds to either
-a supported statistic (mean.py, std.py) or an intermediate process (tdigest.py)
-in order to achiveve a statistic.
+Each of the modules in one_pass.statistics.library corresponds to a
+supported statistic. The primary API for each statistic is the
+``StatComputer`` subclass defined within that module; the class methods
+``update``, ``finalize``, and ``build_wireframe`` encapsulate all
+statistic-specific logic.
 
 The function names and signatures follow a specific pattern, which
 seeks to provide clear meaning and structure throughout this library.
@@ -59,39 +61,52 @@ transform_<stat>
 ==============
 
     These functions perform transformation on finalized arrays. They serve as helpers
-    while converting the finalized numpy arrays into the xr.DataSet objects that the
+    while converting the finalized numpy arrays into the xr.Dataset objects that the
     OPA outputs.
 """
 
-from .histogram import finalize_histogram, finalize_histogram_mpi
-from .iams import finalize_iams, update_iams
-from .mean import update_mean
-from .min import update_min
-from .max import update_max
-from .percentile import (
-    finalize_percentile,
-    finalize_percentile_mpi,
-)
-from .std import finalize_std
-from .sum import update_sum
-from .tdigest import initialise as initialise_tdigest, update as update_tdigest
-from .threshold import update_threshold
-from .variance import update_var
+from .base import BaseCumulative, StatComputer
+from .utils import get_memmap_path, get_now_str, make_attr
+from .histogram import HistogramComputer
+from .iams import IamsComputer, calculate_iams
+from .max import MaxComputer
+from .mean import MeanComputer, two_pass_mean
+from .mdc import MdcComputer
+from .min import MinComputer, MinMaxComputer
+from .percentile import PercentileComputer
+from .std import StdComputer
+from .sum import SumComputer
+from .tdigest import initialise as initialise_tdigest
+from .tdigest.update import TdigestComputer
+from .threshold import ThreshExceedComputer
+from .variance import VarBaseComputer, VarComputer, two_pass_var
 
 __all__ = [
+    # Utilities
+    "get_memmap_path",
+    "get_now_str",
+    "make_attr",
+    # Base
+    "BaseCumulative",
+    "StatComputer",
+    # Computers
+    "HistogramComputer",
+    "IamsComputer",
+    "MaxComputer",
+    "MeanComputer",
+    "MdcComputer",
+    "MinComputer",
+    "MinMaxComputer",
+    "PercentileComputer",
+    "StdComputer",
+    "SumComputer",
+    "TdigestComputer",
+    "ThreshExceedComputer",
+    "VarBaseComputer",
+    "VarComputer",
+    # Helpers / utilities kept for backward compatibility
+    "calculate_iams",
     "initialise_tdigest",
-    "finalize_histogram",
-    "finalize_histogram_mpi",
-    "finalize_iams",
-    "finalize_percentile",
-    "finalize_percentile_mpi",
-    "finalize_std",
-    "update_iams",
-    "update_mean",
-    "update_min",
-    "update_max",
-    "update_sum",
-    "update_tdigest",
-    "update_threshold",
-    "update_var",
+    "two_pass_mean",
+    "two_pass_var",
 ]

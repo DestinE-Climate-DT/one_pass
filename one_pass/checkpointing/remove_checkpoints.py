@@ -1,56 +1,57 @@
 """Module for removing checkpoint files after computation completes."""
 
 import os
-from typing import TYPE_CHECKING
+from logging import Logger
+
+from one_pass.request import Request
 
 
-if TYPE_CHECKING:
-    from one_pass.opa import Opa
-
-
-def _remove_mp_checkpoints(opa: "Opa"):
-    # Remove all worker checkpoint files
-    opa.logger.debug("removing MP worker checkpoints")
-    n_workers = opa.workers
-    for worker_id in range(n_workers):
-        checkpoint_file = opa.request.checkpoint_file_for_worker(worker_id, n_workers)
+def _remove_mp_checkpoints(logger: Logger, workers: int, request: Request):
+    logger.debug("removing MP worker checkpoints")
+    for worker_id in range(workers):
+        checkpoint_file = request.checkpoint_file_for_worker(worker_id, workers)
         if os.path.isfile(checkpoint_file):
             os.remove(checkpoint_file)
 
 
-def remove_checkpoints(opa: "Opa"):
+def remove_checkpoints(
+    keep_checkpoints: bool,
+    request: Request,
+    workers: int,
+    logger: Logger,
+):
     """Remove checkpoint files after successful computation.
-
-    This function cleans up checkpoint files when computation is complete,
-    unless explicitly configured to keep them.
 
     Parameters
     ----------
-    opa : Opa
-        OPA instance containing checkpoint configuration and file path.
+    keep_checkpoints : bool
+        If True, checkpoint files are kept and nothing is removed.
+    request : Request
+        Request configuration providing checkpoint file paths.
+    workers : int
+        Number of parallel workers (>1 indicates MP mode).
+    logger : Logger
+        Logger for debug messages.
 
     Notes
     -----
     The checkpoint file is only removed if:
-    - opa.keep_checkpoints is False
+    - keep_checkpoints is False
     - Checkpointing was enabled in the request
     - The checkpoint file exists on disk
 
-    For MP mode (workers > 1), removes all worker checkpoint files and main checkpoint file.
-    For MPI mode, each rank removes its own checkpoint file.
-    For serial mode, removes the single checkpoint file.
+    For MP mode (workers > 1), removes all worker checkpoint files and the
+    main checkpoint file.  For MPI and serial mode, removes the single file.
     """
-    if opa.keep_checkpoints:
+    if keep_checkpoints:
         return
-    if not opa.request.checkpoint:
+    if not request.checkpoint:
         return
 
-    # Check if we're in MP mode (workers > 1, not MPI)
-    mp_launched = opa.workers > 1
+    mp_launched = workers > 1
     if mp_launched:
-        _remove_mp_checkpoints(opa)
+        _remove_mp_checkpoints(logger, workers, request)
 
-    # Remove single checkpoint file (serial, MP and MPI)
-    if os.path.isfile(opa.request.checkpoint_file):
-        opa.logger.debug("removing checkpoint")
-        os.remove(opa.request.checkpoint_file)
+    if os.path.isfile(request.checkpoint_file):
+        logger.debug("removing checkpoint")
+        os.remove(request.checkpoint_file)

@@ -1,114 +1,120 @@
 """One-Pass threshold library."""
 
-# pylint: disable=W0613
+# pylint: disable=W0613,R0903,R0913,R0914,R0915,R0917
 
-from typing import TYPE_CHECKING
+from __future__ import annotations
+
+from logging import Logger
+from typing import List, Optional, TYPE_CHECKING
 
 import numpy as np
 import xarray as xr
 
+from one_pass.datasetinfo import DatasetInfo
+from one_pass.mpi import MPI_LAUNCHED, MPI_RANK
 from one_pass.options import StatKey
+from one_pass.request import Request
+from .base import BaseCumulative, StatComputer
+from .utils import make_attr
 
 if TYPE_CHECKING:
-    from one_pass.opa import Opa
+    from one_pass.time.opa_time import OpaTime
 
 
-def preprocess_threshold(
-    opa: "Opa", data_source: xr.DataArray, weight: int
-) -> xr.DataArray:
-    """
-    Preprocess data for multi-threshold calculation.
+class ThreshExceedComputer(StatComputer):
+    """Computer for the threshold exceedance statistic."""
 
-    Arguments
-    ---------
-    opa : Opa class
-    data_source : xr.DataArray of shape (time, lat, lon)
-    weight : number of timesteps in the incoming data chunk
+    stat_key = "thresh_exceed"
 
-    Returns
-    ---------
-    xr.DataArray of shape (1, num_thresholds, lat, lon)
-    """
-    thresholds = np.array(opa.request.thresh_exceed)  # shape (num_thresholds,)
-    num_thresholds = thresholds.size
+    class Cumulative(BaseCumulative):
+        """Cumulative state for the threshold exceedance statistic."""
 
-    # Expand data for broadcasting: (time, 1, lat, lon)
-    data_exp = data_source.expand_dims({"threshold": num_thresholds}, axis=1)
-    data_exp = data_exp.assign_coords({"threshold": thresholds})
+        def __init__(self, shape: tuple, thresh_exceed: List[float]) -> None:
+            self.thresh_exceed: np.ndarray = np.zeros(
+                (shape[0], len(thresh_exceed), *shape[1:]), dtype=np.float64
+            )
 
-    exceedances = data_exp > thresholds[:, np.newaxis, np.newaxis]  # broadcasts
+    def __init__(self, thresh_exceed: List[float]) -> None:
+        self.thresh_exceed = thresh_exceed
 
-    if weight > 1:
-        # Sum over time to get counts
-        exceedances = exceedances.sum(dim="time", keepdims=True)
-    else:
-        exceedances = exceedances.astype(int).sum(dim="time", keepdims=True)
+    @classmethod
+    def make_cumulative(
+        cls, request: Request, shape: tuple
+    ) -> "ThreshExceedComputer.Cumulative":
+        return cls.Cumulative(shape, request.thresh_exceed)
 
-    # Ensure threshold coordinate order is preserved
-    # exceedances = exceedances.transpose("time", "threshold", "lat", "lon")
+    def _preprocess(
+        self,
+        data_source: xr.DataArray,
+        weight: int,
+    ) -> xr.DataArray:
+        """Convert raw data chunk to per-threshold exceedance counts.
 
-    return exceedances
+        Returns an array of shape (1, num_thresholds, lat, lon) counting
+        how many times each threshold was exceeded within the chunk.
+        """
+        thresholds = np.array(self.thresh_exceed)
+        num_thresholds = thresholds.size
 
+        data_exp = data_source.expand_dims({"threshold": num_thresholds}, axis=1)
+        data_exp = data_exp.assign_coords({"threshold": thresholds})
 
-def calculate_threshold(opa: "Opa", data_source: xr.DataArray, weight: int) -> float:
-    """Main threshold calculation logic.
+        exceedances = data_exp > thresholds[:, np.newaxis, np.newaxis]
 
-    Arguments
-    ---------
-    opa : Opa class
-    data_source : incoming data chunk
-    weight : length of time dimension of incoming data chunk
+        if weight > 1:
+            exceedances = exceedances.sum(dim="time", keepdims=True)
+        else:
+            exceedances = exceedances.astype(int).sum(dim="time", keepdims=True)
+        return exceedances
 
-    Returns
-    ---------
-    Calculated threshold value
-    """
-    cumulative = opa.statistics.cumulative
-    cumulative_threshold = cumulative[StatKey.THRESH_EXCEED]
-    return cumulative_threshold + data_source
+    def _calculate(
+        self,
+        prev_counts: np.ndarray,
+        data_source: xr.DataArray,
+        weight: int,
+    ) -> np.ndarray:
+        """Accumulate exceedance counts."""
+        return prev_counts + data_source
 
+    def update(
+        self,
+        cum: "ThreshExceedComputer.Cumulative",
+        data_source: xr.DataArray,
+        time: OpaTime,
+        data_set_info: DatasetInfo,
+        workers: int,
+        logger: Logger,
+    ) -> None:
+        weight = data_source.time.size
+        preprocessed = self._preprocess(data_source, weight)
+        cum.thresh_exceed = self._calculate(cum.thresh_exceed, preprocessed, weight)
 
-def postprocess_threshold(opa: "Opa", result: float, weight: int) -> float:
-    """Update cumulative values with calculated threshold.
+    def finalize(
+        self,
+        cum: "ThreshExceedComputer.Cumulative",
+        data_set_info: DatasetInfo,
+        workers: int,
+        logger: Logger,
+    ) -> Optional[np.ndarray]:
+        if MPI_LAUNCHED and MPI_RANK != 0:
+            return None
+        return cum.thresh_exceed
 
-    Arguments
-    ---------
-    opa : Opa class
-    result : Calculated threshold value
-    weight : length of time dimension of incoming data chunk
+    def build_wireframe(
+        self,
+        wireframe: xr.DataArray,
+        cum: "ThreshExceedComputer.Cumulative",
+    ) -> xr.DataArray:
+        """Add threshold dimension to the wireframe."""
+        wireframe = wireframe.expand_dims(
+            dim={"thresholds": len(self.thresh_exceed)}, axis=1
+        )
+        new_coord_attrs = {"history": make_attr(StatKey.THRESH_EXCEED.value)}
+        wireframe = wireframe.assign_coords(
+            thresholds=("thresholds", self.thresh_exceed, new_coord_attrs)
+        )
+        return wireframe
 
-    Returns
-    ---------
-    Final threshold value
-    """
-    cumulative = opa.statistics.cumulative
-    cumulative[StatKey.THRESH_EXCEED] = result
-    return result
-
-
-def update_threshold(opa: "Opa", data_source: xr.DataArray, weight: int):
-    """Computes one pass threshold with weight corresponding to the number
-    of timesteps being added. Also updates count.
-
-    Arguments
-    ---------
-    opa : Opa class
-    data_source : incoming data chunk
-    weight : length of time dimension of incoming data chunk
-
-    Returns
-    ---------
-    opa.time.count : updated with weight
-    opa.statistics.threshold_cum : updated cumulative threshold
-    """
-
-    # 1. Pre-processing
-    preprocessed_data = preprocess_threshold(opa, data_source, weight)
-
-    # 2. Main calculation
-    result = calculate_threshold(opa, preprocessed_data, weight)
-
-    # 3. Post-processing
-    final_result = postprocess_threshold(opa, result, weight)
-
-    return final_result
+    @classmethod
+    def from_request(cls, request: Request) -> ThreshExceedComputer:
+        return cls(request.thresh_exceed)

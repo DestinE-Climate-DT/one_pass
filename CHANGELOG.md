@@ -1,5 +1,36 @@
 # Changelog
 
+## [v0.11.0] - 2026/12/18
+
+### Added
+- **Mean Diurnal Cycle (`"mdc"`)** built-in statistic (`one_pass/statistics/library/mdc.py`): computes the mean value for each time-of-day bin across the full aggregation period.  The number of bins is derived from `request.time_step` as `N_bins = 1440 / time_step` (e.g. 24 bins for hourly data, 48 for half-hourly).  The output dataset carries a new `diurnal` dimension whose coordinate values are hours since midnight.  `StatKey.MDC` ("mdc") added to `options.py`; `MdcComputer` registered in `computers.py` and exported from `statistics/library/__init__.py`.
+- **Custom user-defined statistics** via `StatRegistry` (`one_pass/statistics/registry.py`): a singleton registry maps stat-key strings to `StatComputer` subclasses.  Users can now extend OPA with arbitrary new statistics—without touching library source code—by subclassing `StatComputer`, defining a `stat_key` class attribute, and calling `stat_registry.register(MyComputer)` before creating a `Request`.  The `make_stat_computer` factory and the full `Opa` pipeline automatically discover registered entries.  The registry is exported as `one_pass.stat_registry` in the top-level package.  See `examples/03_CustomStatComputer.ipynb` for a minimal RMS example and `examples/04_CapacityFactorHistogramComputer.ipynb` for a domain-specific extension of the built-in `HistogramComputer`.
+- `Request.stat` now accepts plain `str` values in addition to `StatKey` members, enabling registered custom keys to pass validation; MPI restriction is also relaxed for non-`StatKey` entries so custom computers may supply their own parallelism strategy.
+- Notebooks reorganised under `examples/`: `01_OnePassExample.ipynb` (general usage), `02_DistributionStats.ipynb` (histogram & percentile), `03_CustomStatComputer.ipynb` (custom `RmsComputer`), `04_CapacityFactorHistogramComputer.ipynb` (capacity-factor histogram); shared helpers extracted to `examples/utils.py`.
+- Optional spatial **mask** for TDigest-based statistics (`histogram`, `percentile`): request key `mask` (path to `.npy` or `.nc`), loaders on `DatasetInfo.from_mask`, masked-out grid points excluded from cumulative updates, full-grid output with `NaN` (percentile) or `0` / `NaN` (histogram counts / bin edges), and a `mask` variable in the final `xr.Dataset`; serial, multiprocessing, and MPI paths supported (`tests/test_mask.py`)
+- `OpaComputeEngine` (`one_pass/engine.py`) consolidates the entire compute pipeline; `Opa` is reduced to a thin facade with delegation properties and direct-delegate methods
+- `StatComputer` ABC (`statistics/library/base.py`) and ten concrete subclasses (`statistics/computers.py`) replace the `_UPDATE_FUN`, `_FINALIZE_FUNCTIONS`, and `_SHAPE_CONVERSION` dispatch tables with polymorphism; per-computer typed `Cumulative(BaseCumulative)` classes replace the untyped `CumulativeStats(defaultdict)`
+- `OpaComputeContext` protocol (`one_pass/_protocols.py`) and `DatasetInfo` dataclass (`one_pass/datasetinfo.py`) extracted to break circular imports and remove `TYPE_CHECKING` guards across the codebase
+- Engine-isolation test suite `tests/test_engine.py`
+- Bias-adjustment request keys aligned with `bias_corr` v0.5.8: `ba_detrend_method`, `ba_detrend_start_year`, `ba_detrend_slope_file`, `ba_correct_dry_days`, `ba_future_dry_day_weight`, `ba_dry_day_criteria`, `ba_min_wet_fraction`, `ba_max_dry_day_factor`, `ba_max_output`, `ba_cluster`
+- Tests `tests/test_bias_adjustment_request.py` for validation and adapter forwarding to `bias_corr`
+
+### Changed
+- Bias adjustment interface aligned with `bias_corr` v0.5.8 (`ba_cluster` forces evaluate-only mapping; new kwargs forwarded in `one_pass/statistics/bias_correction.py`)
+- Bias Adjustment dependency (`bias_corr`) updated to v0.5.8
+- `OpaTime` and `OpaStatistics` constructors take explicit dependencies instead of the `Opa` god object; all major helper functions (`save_output_nc`, `remove_checkpoints`, `check_raw`, …) similarly take explicit arguments instead of `opa: Opa`
+- `OpaStatistics.initialize()` returns `StatisticsInitResult` instead of mutating caller state; `add_final()` takes explicit `(cur_statistics, num_statistics)` and returns `bool`
+- `DatasetInfo` fields renamed: `shape_data_source_tail` → `spacial_shape`, `size_data_source_tail` → `spacial_size`
+- `StatComputer.update` drops the `weight` argument (derivable from `data_source.time.size`)
+
+### Removed
+- `statistics/cumulative.py` and `statistics/tdigest.py`, superseded by the `StatComputer`/`BaseCumulative` hierarchy
+
+### Fixed
+- Fix output data variable name `None` when `compute()` is passed an unnamed `xr.DataArray`.
+- Clear validation errors for invalid `ba_agg_method` / `ba_future_method` when bias adjusting
+- `scripts/run_mpi_tests.sh`: run MPI checks through `scripts/test_mpi_functionality.py` instead of launching pytest under `mpirun`, consistent with `pyproject.toml` ignoring `tests/mpi` and disabling MPI pytest plugins in the default test run.
+
 ## v0.10.0 - 2026/02/23
 
 ### Added

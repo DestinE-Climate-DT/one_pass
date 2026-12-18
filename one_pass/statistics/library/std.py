@@ -2,29 +2,42 @@
 
 # pylint: disable=W0613
 
-from typing import TYPE_CHECKING
+from __future__ import annotations
+
+from logging import Logger
+from typing import Optional
 
 import numpy as np
-from numpy.typing import NDArray
 
-if TYPE_CHECKING:
-    from one_pass.opa import Opa
+from one_pass.datasetinfo import DatasetInfo
+from one_pass.mpi import MPI_LAUNCHED, MPI_RANK
+from one_pass.request import Request
+from .variance import VarBaseComputer
+
+# pylint: disable=W0613,R0903,R0913,R0914,R0915,R0917
 
 
-def finalize_std(opa: "Opa") -> NDArray:
-    """Computes one pass standard deviation and create the attribute
-    opa.std_cum by squaring the variance. This is only done when
-    n_data = count to stop the opa checkpoint std_cum along with
-    the continuous variance.
+class StdComputer(VarBaseComputer):
+    """Computer for the standard deviation statistic.
 
-    Arguments
-    ---------
-    opa : Opa class
-
-    Returns
-    -------
-    opa.std_cum : np.ndarray updated cumulative standard deviation by
-            square rooting the value of the cumulative variance.
+    Shares the same M2 update logic as :class:`VarComputer`; the only
+    difference is that ``finalize`` takes the square root of the variance.
     """
 
-    return np.sqrt(opa.statistics.cumulative["var"])
+    stat_key = "std"
+
+    def finalize(
+        self,
+        cum: "VarBaseComputer.Cumulative",
+        data_set_info: DatasetInfo,
+        workers: int,
+        logger: Logger,
+    ) -> Optional[np.ndarray]:
+        logger.debug("Finalize function: finalize_std")
+        if MPI_LAUNCHED and MPI_RANK != 0:
+            return None
+        return np.sqrt(cum.var)
+
+    @classmethod
+    def from_request(cls, request: Request) -> StdComputer:
+        return cls(request.stat_freq)

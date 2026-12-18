@@ -8,7 +8,6 @@ from bisect import bisect_right
 from functools import partial
 from logging import Logger
 import typing as T
-from typing import TYPE_CHECKING
 
 import numpy as np
 import pandas as pd
@@ -16,14 +15,10 @@ import xarray as xr
 
 
 from .conversion import get_minutes_into_word
-
-if TYPE_CHECKING:
-    from .opa_time import OpaTime
+from .opa_time import OpaTime
 
 
-def _validate_time_gap(
-    opatime: "OpaTime", first_timestamp: pd.Timestamp, logger: Logger
-):
+def _validate_time_gap(opatime: OpaTime, first_timestamp: pd.Timestamp, logger: Logger):
     """Validate the time gap between the last seen and first new timestamp."""
 
     time_gap = (first_timestamp - opatime.last_timestamp).total_seconds() / 60
@@ -49,7 +44,7 @@ def _validate_time_gap(
 
 
 def _validate_timestamps(
-    opatime: "OpaTime", timestamps: T.Sequence[pd.Timestamp], logger: Logger
+    opatime: OpaTime, timestamps: T.Sequence[pd.Timestamp], logger: Logger
 ):
     """Validate that incoming timestamps are monotonic, evenly spaced, and match request."""
     if len(timestamps) == 1:
@@ -79,7 +74,7 @@ def _validate_timestamps(
 
     # Check if the timestep matches the time step of the request
     if timestep != opatime.timestep:
-        opatime.opa.request.time_step = timesteps[0]
+        opatime.request.time_step = timesteps[0]
         logger.warning(
             f"The timestep of the incoming data ({timesteps[0]}) "
             f"does not coincide with the time step of the request ({opatime.timestep}). "
@@ -88,7 +83,7 @@ def _validate_timestamps(
 
 
 def _discard_seen_data(
-    opatime: "OpaTime",
+    opatime: OpaTime,
     data_source: xr.DataArray,
     timestamps: T.Sequence[pd.Timestamp],
     logger: Logger,
@@ -113,7 +108,7 @@ def _discard_seen_data(
 
 
 def _get_start_point(
-    opatime: "OpaTime",
+    opatime: OpaTime,
     timestamps: T.List[pd.Timestamp],
     first_year: T.Optional[int] = None,
 ) -> T.Union[int, None]:
@@ -123,9 +118,9 @@ def _get_start_point(
     ts_request = opatime.timestep
 
     if opatime.continuous:
-        time_word = opatime.opa.request.output_freq
+        time_word = opatime.request.output_freq
     else:
-        time_word = opatime.opa.request.stat_freq
+        time_word = opatime.request.stat_freq
 
     # Obtain a callable that takes in a timestamp and outputs a number of minutes
     fun = partial(get_minutes_into_word, time_word=time_word, first_year=first_year)
@@ -145,7 +140,7 @@ def _get_start_point(
 
 
 def _crop_previous_timestamps(
-    opatime: "OpaTime",
+    opatime: OpaTime,
     data_source: xr.DataArray,
     timestamps: T.Sequence[pd.Timestamp],
     logger: Logger,
@@ -172,7 +167,7 @@ def _crop_previous_timestamps(
     return data_source.isel(time=slice(index, None)), True
 
 
-def validate(opatime: "OpaTime", data: xr.DataArray, logger: Logger) -> T.Tuple[
+def validate(opatime: OpaTime, data: xr.DataArray, logger: Logger) -> T.Tuple[
     xr.DataArray,
     bool,
     bool,
@@ -251,7 +246,7 @@ def validate(opatime: "OpaTime", data: xr.DataArray, logger: Logger) -> T.Tuple[
     return data, False, True
 
 
-def split(opatime: "OpaTime", data: xr.DataArray, logger: Logger):
+def split(opatime: OpaTime, data: xr.DataArray, logger: Logger):
     """Split data into current and carryover portions based on time boundaries.
 
     Parameters

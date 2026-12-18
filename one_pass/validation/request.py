@@ -6,10 +6,13 @@ valid values and appropriate combinations for the requested statistics.
 
 from __future__ import annotations
 
+import os
 from datetime import date
 from typing import TYPE_CHECKING
 
 import numpy as np
+
+BA_DETREND_METHODS = ("centered", "anchored")
 
 from one_pass.options import (
     StatKey,
@@ -129,7 +132,7 @@ def mix_of_stat_and_output_freq(output_freq, stat_freq, request, logger):
                 raise_key_error_freq_mix(output_freq, stat_freq)
 
 
-def check_thresh_exceed(request: Request, logger):
+def check_thresh_exceed(request: "Request", logger):
     """Validate threshold exceedance configuration.
 
     Ensures thresh_exceed is properly specified when stat='thresh_exceed'.
@@ -189,7 +192,7 @@ def check_thresh_exceed(request: Request, logger):
     )
 
 
-def check_histogram(request, logger):
+def check_histogram(request: "Request", logger):
     """Validate histogram configuration and set defaults.
 
     Checks histogram-specific parameters and warns about default bin count.
@@ -214,7 +217,7 @@ def check_histogram(request, logger):
             request.bins = 10
 
 
-def _default_percentile(request, logger):
+def _default_percentile(request: "Request", logger):
     """Function that issues sets default value
     for the percentile list option, issuing a warning.
     """
@@ -228,7 +231,7 @@ def _default_percentile(request, logger):
     )
 
 
-def check_percentile(request, logger):
+def check_percentile(request: "Request", logger):
     """Validate percentile configuration and set defaults.
 
     Ensures percentile_list is properly specified or sets default values.
@@ -302,7 +305,7 @@ def check_iams(request):
             )
 
 
-def check_raw(request, logger):
+def check_raw(request: "Request", logger):
     """Check that if raw has been selected as the statistic then the user knows that
     the opa will not alter the time dimension and the variables "stat_freq" and
     "output_freq" will be ignored.
@@ -316,7 +319,7 @@ def check_raw(request, logger):
         )
 
 
-def check_deprecation(request, logger):
+def check_deprecation(request: "Request", logger):
     """Check if the input frequency is annually, will now change this to yearly
     and flag Future depcripiation warning.
     """
@@ -337,7 +340,7 @@ def check_deprecation(request, logger):
         )
 
 
-def check_compression(request, logger):
+def check_compression(request: "Request", logger):
     """Check whether cmpression has been passed, and defaults it to 1 in the case of
     the stat being "histogram" or "percentile".
     """
@@ -381,7 +384,7 @@ def check_legacy_bias_adjustment(request: "Request", logger):
         )
 
 
-def check_bias_adjustment(request):
+def check_bias_adjustment(request, logger=None):
     """Check that if bias adjustment has been selected, the correct values have been set.
     The stat must be equal to raw and an appropriate bias adjustment
     method must have been set.
@@ -390,10 +393,42 @@ def check_bias_adjustment(request):
         return
     if request.ba_reference_dir is None:
         raise ValueError("When bias adjusting, ba_reference_dir must be set.")
+    if request.save_filepath is None:
+        raise ValueError("When bias adjusting, save_filepath must be set.")
     if request.ba_agg_method not in ("sum", "mean"):
-        raise ValueError("When bias adjusting, ba_reference_dir must be set.")
+        raise ValueError(
+            "When bias adjusting, ba_agg_method must be 'sum' or 'mean', "
+            f"not {request.ba_agg_method!r}."
+        )
     if request.ba_future_method not in ("additive", "multiplicative"):
-        raise ValueError("When bias adjusting, ba_reference_dir must be set.")
+        raise ValueError(
+            "When bias adjusting, ba_future_method must be 'additive' or "
+            f"'multiplicative', not {request.ba_future_method!r}."
+        )
+    if request.ba_detrend_method not in BA_DETREND_METHODS:
+        raise ValueError(
+            "When bias adjusting, ba_detrend_method must be one of "
+            f"{BA_DETREND_METHODS}, not {request.ba_detrend_method!r}."
+        )
+    if request.ba_dry_day_criteria and not request.ba_correct_dry_days:
+        raise ValueError(
+            "When bias adjusting, ba_dry_day_criteria requires "
+            "ba_correct_dry_days=True."
+        )
+    if request.ba_detrend_slope_file is not None and not os.path.isfile(
+        request.ba_detrend_slope_file
+    ):
+        raise ValueError(
+            "When bias adjusting, ba_detrend_slope_file must point to an "
+            f"existing file, not {request.ba_detrend_slope_file!r}."
+        )
+    if request.ba_cluster and logger is not None:
+        logger.warning(
+            "ba_cluster=True: model TDigests under %s/ba must be pre-estimated "
+            "cluster T-Digests (bias_corr_est --cluster_file); mapping is "
+            "evaluate-only and does not update TDigests in-stream.",
+            request.save_filepath,
+        )
     try:
         date.fromisoformat(request.ba_future_start_date)
     except ValueError as exc:
@@ -401,11 +436,9 @@ def check_bias_adjustment(request):
             f"request.ba_future_start_date ({request.ba_future_start_date}) "
             "is not a valid date in YYYY-MM-DD format."
         ) from exc
-    if request.ba_reference_dir is None:
-        raise ValueError("When bias adjusting, ba_reference_dir must be set.")
 
 
-def check_request(request, logger):
+def check_request(request: "Request", logger):
     """Validate complete OPA request configuration.
 
     Main validation entry point that runs all validation checks on the request.
@@ -444,4 +477,4 @@ def check_request(request, logger):
     check_raw(request, logger)
     check_compression(request, logger)
     check_legacy_bias_adjustment(request, logger)
-    check_bias_adjustment(request)
+    check_bias_adjustment(request, logger)

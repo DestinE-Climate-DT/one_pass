@@ -18,6 +18,8 @@ Following the mathematical representation, at a given step :math:`i`, the checkp
 
 **Parallel Processing:** OnePass supports parallel computation for ``histogram`` and ``percentile`` statistics through MPI (Message Passing Interface) for distributed computing across multiple nodes, or multiprocessing (``workers > 1``) for single-node parallelism. Other statistics run in serial mode. See :doc:`parallel_computing_quick_reference` for details on enabling parallel processing.
 
+**Spatial masking:** For ``histogram`` and ``percentile`` only, an optional ``mask`` file (``.npy`` or ``.nc``) restricts T-Digest updates to selected grid points while still returning full-grid outputs. See :doc:`spatial_masking`.
+
 Running in Python
 --------------------
 

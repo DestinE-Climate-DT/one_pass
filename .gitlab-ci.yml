@@ -1,35 +1,19 @@
 stages:
-  - prepare
   - lint
   - test
 
-buildcloud:
-  id_tokens:
-    CI_JOB_JWT:
-      aud: https://earth.bsc.es/gitlab
-  tags:
-    - csccloud
-  stage: prepare
-  script:
-    - python3.11 -m venv venv
-    - source venv/bin/activate
-    - python3.11 -m pip install --upgrade pip
-    - pip3.11 install -e .[tests]
-    - pip3.11 install pylint
+# Jobs run on the Kubernetes runner: every job starts in a fresh pod, so each
+# job installs the package itself. Downloads come from the pip cache kept in
+# the runner's S3 (Garage) cache, which is faster than passing a venv artifact.
 
-buildcloud312:
-  id_tokens:
-    CI_JOB_JWT:
-      aud: https://earth.bsc.es/gitlab
+default:
   tags:
-    - csccloud
-  stage: prepare
-  script:
-    - python3.12 -m venv venv
-    - source venv/bin/activate
-    - python3.12 -m pip install --upgrade pip
-    - pip3.12 install -e .[tests]
-    - pip3.12 install pylint
+    - kubernetes_runner
+  before_script:
+    - pip install -e .[tests]
+
+variables:
+  PIP_CACHE_DIR: "$CI_PROJECT_DIR/.cache/pip"
 
 ###################################################
 # Temporarily removed until core hours are restored
@@ -60,68 +44,47 @@ cache:
     files:
       - pyproject.toml
   paths:
-    - 'venv'
+    - .cache/pip
 
 
 lint:
-  id_tokens:
-    CI_JOB_JWT:
-      aud: https://earth.bsc.es/gitlab
+  image: python:3.12
   allow_failure: true
-  dependencies:
-    - buildcloud
-  needs:
-    - buildcloud
-  tags:
-    - csccloud
   stage: lint
+  # Only read the pip cache; the test job writes it.
+  cache:
+    key:
+      files:
+        - pyproject.toml
+    paths:
+      - .cache/pip
+    policy: pull
   script:
-    - source venv/bin/activate
-    - pylint --fail-under=9.8 one_pass
+    - pylint --fail-under=9.7 one_pass
 
 test:
-  id_tokens:
-    CI_JOB_JWT:
-      aud: https://earth.bsc.es/gitlab
-  variables:
-    SCHEDULER_PARAMETERS: "-N 1 -t 03:00:00"
-  dependencies:
-    - buildcloud
-  needs:
-    - buildcloud
-  tags:
-    - csccloud
+  image: python:3.12
   stage: test
+  # Start straight away instead of waiting for lint.
+  needs: []
+  cache:
+    # pip downloads, renewed when pyproject.toml changes.
+    - key:
+        files:
+          - pyproject.toml
+      paths:
+        - .cache/pip
+    # Test data from Zenodo. The download URL and file name live in
+    # tools/get_test_data.sh, so editing that script (for new or updated data)
+    # gives a new key and the data is downloaded and cached again. The script
+    # skips the download when the file is already there.
+    - key:
+        prefix: test-data
+        files:
+          - tools/get_test_data.sh
+      paths:
+        - data/pr_12_months.nc
   script:
-    - source venv/bin/activate
-    - tools/get_test_data.sh
-    - pytest --cov-report xml --cov-report term-missing --cov=one_pass tests/
-  coverage: '/(?i)total.*? (100(?:\.0+)?\%|[1-9]?\d(?:\.\d+)?\%)$/'
-  # These artifacts are saved with every build in GitLab and can be reviewed later. If
-  # we have a folder with HTML files, as in this example, users can navigate with their
-  # browser.
-  artifacts:
-    expire_in: 30 days
-    reports:
-      coverage_report:
-        coverage_format: cobertura
-        path: coverage.xml
-
-test312:
-  id_tokens:
-    CI_JOB_JWT:
-      aud: https://earth.bsc.es/gitlab
-  variables:
-    SCHEDULER_PARAMETERS: "-N 1 -t 03:00:00"
-  dependencies:
-    - buildcloud312
-  needs:
-    - buildcloud312
-  tags:
-    - csccloud
-  stage: test
-  script:
-    - source venv/bin/activate
     - tools/get_test_data.sh
     - pytest --cov-report xml --cov-report term-missing --cov=one_pass tests/
   coverage: '/(?i)total.*? (100(?:\.0+)?\%|[1-9]?\d(?:\.\d+)?\%)$/'

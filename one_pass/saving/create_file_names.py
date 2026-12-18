@@ -1,14 +1,13 @@
 """Utilities for creating output file names for NetCDF files."""
 
-from typing import Optional, TYPE_CHECKING
+from typing import Optional
 
 import pandas as pd
 import xarray as xr
 
 from one_pass.options import FrequencyKey
-
-if TYPE_CHECKING:
-    from one_pass.opa import Opa
+from one_pass.request import Request
+from one_pass.time.opa_time import OpaTime
 
 
 def create_raw_file_name(data_source: xr.DataArray) -> str:
@@ -39,13 +38,15 @@ def create_raw_file_name(data_source: xr.DataArray) -> str:
     return timestamp_list[0].strftime("%Y_%m_%d_T%H_%M")
 
 
-def _create_filename_span(opa: "Opa", time_word: FrequencyKey):
+def _create_filename_span(time: OpaTime, request: Request, time_word: FrequencyKey):
     """Create filename for appended statistics spanning multiple periods.
 
     Parameters
     ----------
-    opa : Opa
-        OPA instance with time and request information.
+    time : OpaTime
+        OPA time-tracking instance.
+    request : Request
+        OPA request configuration.
     time_word : FrequencyKey
         Temporal frequency determining the filename format.
 
@@ -68,16 +69,16 @@ def _create_filename_span(opa: "Opa", time_word: FrequencyKey):
         FrequencyKey.DAILY_NOON,
     ):
         return (
-            opa.time.first_timestamp.strftime("%Y_%m_%d_T%H")
+            time.first_timestamp.strftime("%Y_%m_%d_T%H")
             + "_to_"
-            + opa.time.init_timestamp.strftime("%Y_%m_%d_T%H")
+            + time.init_timestamp.strftime("%Y_%m_%d_T%H")
         )
 
     if time_word in (FrequencyKey.DAILY, FrequencyKey.WEEKLY):
         return (
-            opa.time.first_timestamp.strftime("%Y_%m_%d")
+            time.first_timestamp.strftime("%Y_%m_%d")
             + "_to_"
-            + opa.time.init_timestamp.strftime("%Y_%m_%d")
+            + time.init_timestamp.strftime("%Y_%m_%d")
         )
 
     if time_word in (
@@ -85,28 +86,32 @@ def _create_filename_span(opa: "Opa", time_word: FrequencyKey):
         FrequencyKey.THREE_MONTHLY,
     ):
         return (
-            opa.time.first_timestamp.strftime("%Y_%m")
+            time.first_timestamp.strftime("%Y_%m")
             + "_to_"
-            + opa.time.init_timestamp.strftime("%Y_%m")
+            + time.init_timestamp.strftime("%Y_%m")
         )
 
-    if time_word == FrequencyKey.YEARLY or opa.request.stat == FrequencyKey.TEN_YEARLY:
+    if time_word == FrequencyKey.YEARLY or request.stat == FrequencyKey.TEN_YEARLY:
         return (
-            opa.time.first_timestamp.strftime("%Y")
+            time.first_timestamp.strftime("%Y")
             + "_to_"
-            + opa.time.init_timestamp.strftime("%Y")
+            + time.init_timestamp.strftime("%Y")
         )
 
     raise RuntimeError("Cannot create filename.")
 
 
-def _create_filename_single_point(opa: "Opa", time_word: FrequencyKey):
+def _create_filename_single_point(
+    time: OpaTime, request: Request, time_word: FrequencyKey
+):
     """Create filename for a single statistic (no appending).
 
     Parameters
     ----------
-    opa : Opa
-        OPA instance with time and request information.
+    time : OpaTime
+        OPA time-tracking instance.
+    request : Request
+        OPA request configuration.
     time_word : FrequencyKey
         Temporal frequency determining the filename format.
 
@@ -128,27 +133,29 @@ def _create_filename_single_point(opa: "Opa", time_word: FrequencyKey):
         FrequencyKey.TWELVE_HOURLY,
         FrequencyKey.DAILY_NOON,
     ):
-        return opa.time.init_timestamp.strftime("%Y_%m_%d_T%H")
+        return time.init_timestamp.strftime("%Y_%m_%d_T%H")
 
     if time_word == FrequencyKey.DAILY:
-        return opa.time.init_timestamp.strftime("%Y_%m_%d")
+        return time.init_timestamp.strftime("%Y_%m_%d")
 
     if time_word == FrequencyKey.WEEKLY:
-        return opa.time.init_timestamp.strftime("%Y_%m_%d")
+        return time.init_timestamp.strftime("%Y_%m_%d")
 
     if time_word in (
         FrequencyKey.MONTHLY,
         FrequencyKey.THREE_MONTHLY,
     ):
-        return opa.time.init_timestamp.strftime("%Y_%m")
+        return time.init_timestamp.strftime("%Y_%m")
 
-    if time_word == FrequencyKey.YEARLY or opa.request.stat == FrequencyKey.TEN_YEARLY:
-        return opa.time.init_timestamp.strftime("%Y")
+    if time_word == FrequencyKey.YEARLY or request.stat == FrequencyKey.TEN_YEARLY:
+        return time.init_timestamp.strftime("%Y")
 
     raise RuntimeError("Cannot create filename.")
 
 
-def create_file_name(opa: "Opa", time_word: Optional[str] = None) -> str:
+def create_file_name(
+    time: OpaTime, request: Request, time_word: Optional[FrequencyKey] = None
+) -> str:
     """Create the final filename for a NetCDF output file.
 
     Generates a descriptive filename based on the statistic period and whether
@@ -156,12 +163,14 @@ def create_file_name(opa: "Opa", time_word: Optional[str] = None) -> str:
 
     Parameters
     ----------
-    opa : Opa
-        OPA instance containing time and request configuration.
+    time : OpaTime
+        OPA time-tracking instance.
+    request : Request
+        OPA request configuration.
     time_word : FrequencyKey or None, optional
         Frequency to use for filename generation. Used for continuous statistics
         where stat_freq is continuous but output_freq determines the output period.
-        If None, uses opa.request.stat_freq.
+        If None, uses request.stat_freq.
 
     Returns
     -------
@@ -176,12 +185,12 @@ def create_file_name(opa: "Opa", time_word: Optional[str] = None) -> str:
 
     # used for naming continuous data
     if time_word is None:
-        time_word = opa.request.stat_freq
+        time_word = request.stat_freq
 
     # Filename of a span if we have more than one statistic (_to_)
-    is_span = opa.time.num_statistics > 1
+    is_span = time.num_statistics > 1
 
     if is_span:
-        return _create_filename_span(opa, time_word)
+        return _create_filename_span(time, request, time_word)
 
-    return _create_filename_single_point(opa, time_word)
+    return _create_filename_single_point(time, request, time_word)
